@@ -8,6 +8,8 @@ AI agents are good at deciding *what* to do. They should not be the last line of
 
 > **Status: `request_refund` works and was tested live** on a real WooCommerce install with demo orders and a Supabase Postgres database, driven by Claude Code. Every refund request is checked against business rules in code, the order is re-read right before acting, duplicates are blocked in the database, larger refunds are held for a person, and every step is in an append-only audit log. **Not done yet:** automatic resolution of unclear store answers (next), `cancel_order`, human approval in Slack, and a Shopify adapter. See [Status and roadmap](#status-and-roadmap).
 
+**Demo video (91 s, English captions, no voice):** [youtu.be/lzIKX7VnKEQ](https://youtu.be/lzIKX7VnKEQ). Recorded live against the WooCommerce install and Supabase: an automatic refund, a blocked retry, a refused injection field, a refund held for a person, and the audit rows.
+
 ## What it does today
 
 | Tool | Description |
@@ -95,6 +97,8 @@ Errors (`ok: false`): `REFUND_PENDING` (another request for this order is still 
 | Claude Code: "Refund order 25 in full." | `pending_approval`; Claude Code read `next_step` and did not retry |
 
 **Race test (on a WooCommerce test install, 11.1.2):** 10 parallel full refunds on one $18 order. Sent straight to WooCommerce with the write key: **4 refunds ($72) were recorded**. Sent through the gateway with 10 different keys: **exactly 1 refund**, 9 answers `REFUND_PENDING`. With one key 10 times: 1 refund and 9 replays. WooCommerce has no lock of its own; the Postgres constraints are the protection.
+
+**Recorded demo (Dec 2, 2026):** the main scenarios again with new idempotency keys, filmed for the [demo video](https://youtu.be/lzIKX7VnKEQ): through Claude Code, plus the injection call through the MCP Inspector. The request id in the agent's answer is the one on the store's refund record, and the audit rows show every step.
 
 ### Turning it on
 
