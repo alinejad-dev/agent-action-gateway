@@ -8,13 +8,19 @@ import { resolve } from 'node:path';
 import { parseEnv } from 'node:util';
 import type { Pool } from 'pg';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { planReconcile } from '../src/actions/reconcileRefund.js';
 import { runRefund, type RefundFlowDeps } from '../src/actions/refundFlow.js';
 import type { RefundAnswer } from '../src/actions/refundAnswer.js';
 import type { RefundInput } from '../src/actions/refundInput.js';
 import { createPool, resolveDbSettings } from '../src/db/dbSettings.js';
-import type { RequestsDb } from '../src/db/refundRequests.js';
+import {
+  listReconcileCandidates,
+  RECONCILE_ACTOR,
+  recordStep,
+  type RequestsDb,
+} from '../src/db/refundRequests.js';
 import { loadPolicy } from '../src/policy/policyFile.js';
-import type { OrderSnapshot, RefundResult, StoreAdapter } from '../src/store/adapter.js';
+import type { FindRefundResult, OrderSnapshot, RefundResult, StoreAdapter } from '../src/store/adapter.js';
 import { WooError, type WooErrorKind } from '../src/woo/errors.js';
 import { formatCents } from '../src/woo/money.js';
 
@@ -29,6 +35,9 @@ class FakeStore implements StoreAdapter {
   readonly orders = new Map<string, OrderSnapshot>();
   readonly readErrors = new Map<string, WooErrorKind>();
   readonly answers = new Map<string, RefundResult>(); // a fixed store answer for an order
+  readonly lostAnswers = new Set<string>(); // the refund is recorded, but the answer never arrives
+  readonly refunds: { orderId: string; requestId: string | undefined; storeRefundId: string; cents: number }[] = [];
+  findEnabled = false; // only reconciliation may look refunds up; the flow never does
   refundCalls = 0;
   private nextRefundId = 100;
 
@@ -47,7 +56,8 @@ class FakeStore implements StoreAdapter {
     return { ...order };
   }
 
-  async createRefund({ orderId, amountCents }: { orderId: string; amountCents: number }): Promise<RefundResult> {
+  async createRefund(request: { orderId: string; amountCents: number; requestId?: string }): Promise<RefundResult> {
+    const { orderId, amountCents, requestId } = request;
     this.refundCalls += 1;
     await this.pause();
     const fixed = this.answers.get(orderId);
@@ -59,15 +69,25 @@ class FakeStore implements StoreAdapter {
     const status = refundedCents >= order.totalCents ? 'refunded' : order.status;
     this.orders.set(orderId, { ...order, refundedCents, status });
     this.nextRefundId += 1;
-    return { outcome: 'created', storeRefundId: String(this.nextRefundId), amountCents };
+    const storeRefundId = String(this.nextRefundId);
+    this.refunds.push({ orderId, requestId, storeRefundId, cents: amountCents });
+    if (this.lostAnswers.has(orderId)) return { outcome: 'unknown' };
+    return { outcome: 'created', storeRefundId, amountCents };
   }
 
   async cancelOrder(): Promise<never> {
     throw new Error('cancelOrder must not be called');
   }
 
-  async findRefund(): Promise<never> {
-    throw new Error('findRefund must not be called');
+  // Like the WooCommerce adapter: matched by our request id only; a missing order is never 'absent'.
+  async findRefund({ orderId, requestId }: { orderId: string; requestId: string }): Promise<FindRefundResult> {
+    if (!this.findEnabled) throw new Error('findRefund must not be called');
+    if (!this.orders.has(orderId)) return { outcome: 'unknown' };
+    const matches = this.refunds.filter((r) => r.orderId === orderId && r.requestId === requestId);
+    const [match] = matches;
+    if (matches.length > 1) return { outcome: 'duplicate', storeRefundIds: matches.map((r) => r.storeRefundId) };
+    if (match === undefined) return { outcome: 'absent' };
+    return { outcome: 'found', storeRefundId: match.storeRefundId, amountCents: match.cents };
   }
 }
 
@@ -389,6 +409,121 @@ describe.skipIf(!ENABLED)('request_refund flow on a real Postgres (GATEWAY_DB_TE
     const [row] = await rowsFor('131');
     const audit = await auditFor(row.id);
     expect(audit.filter((entry) => entry.event_type === 'replay')).toHaveLength(9);
+  });
+
+  // ---- reconciliation after a lost answer (what npm run requests:reconcile does, with the age check off) ----
+
+  async function reconcileOrders(store: FakeStore, orderIds: string[]) {
+    store.findEnabled = true;
+    try {
+      const { candidates } = await listReconcileCandidates(pool, { storeId, minAgeSeconds: 0 });
+      const results: string[] = [];
+      for (const candidate of candidates.filter((c) => orderIds.includes(c.orderId))) {
+        const found = await store.findRefund({ orderId: candidate.orderId, requestId: candidate.id });
+        const plan = planReconcile(candidate, found);
+        results.push(`${candidate.orderId}:${plan.kind}`);
+        if (plan.kind === 'apply') {
+          await recordStep(pool, {
+            id: candidate.id,
+            expectedStatus: candidate.status,
+            change: plan.change,
+            audit: { eventType: 'execution', outcome: plan.outcome, detail: plan.detail, actor: RECONCILE_ACTOR },
+          });
+        }
+      }
+      return results;
+    } finally {
+      store.findEnabled = false;
+    }
+  }
+
+  async function quietly<T>(work: () => Promise<T>): Promise<T> {
+    const stderr = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      return await work();
+    } finally {
+      stderr.mockRestore();
+    }
+  }
+
+  it('lost answer after the store refunded: unknown -> reconcile -> succeeded, exactly one refund', async () => {
+    const store = new FakeStore();
+    store.orders.set('140', delivered('140', 1800, '2026-11-13'));
+    store.lostAnswers.add('140');
+    const key = newKey();
+    const first = await quietly(() => runRefund(depsFor(store), input(140, '18.00', key), 'stdio'));
+    expect(summary(first)).toBe('unknown/WITHIN_AUTO_LIMIT');
+    expect(store.refunds).toHaveLength(1); // the store did refund; only the answer was lost
+    expect(summary(await runRefund(depsFor(store), input(140, '18.00', newKey()), 'stdio'))).toBe('REFUND_PENDING');
+
+    expect(await reconcileOrders(store, ['140'])).toEqual(['140:apply']);
+    const [row] = await rowsFor('140');
+    expect(row).toMatchObject({ status: 'succeeded', decision: 'AUTO_APPROVE', store_refund_id: '101' });
+    expect((await auditFor(row.id)).at(-1)).toMatchObject({
+      event_type: 'execution',
+      outcome: 'reconciled:found',
+      store_refund_id: '101',
+      actor: 'script:reconcile',
+    });
+    // Same key: the stored answer, now succeeded. New key: the order is free, the live re-fetch sees the refund.
+    const replay = await runRefund(depsFor(store), input(140, '18.00', key), 'stdio');
+    expect(replay).toMatchObject({ ok: true, data: { status: 'succeeded', store_refund_id: '101', replayed: true } });
+    expect(summary(await runRefund(depsFor(store), input(140, '18.00', newKey()), 'stdio'))).toBe(
+      'rejected/ALREADY_REFUNDED',
+    );
+    expect(store.refunds).toHaveLength(1);
+    expect(store.refundCalls).toBe(1);
+  });
+
+  it('database failure after the store refunded: in_progress -> reconcile -> succeeded, one refund', async () => {
+    const store = new FakeStore();
+    store.orders.set('141', delivered('141', 1800, '2026-11-13'));
+    let connects = 0;
+    const failingDb: RequestsDb = {
+      query: pool.query.bind(pool) as RequestsDb['query'],
+      connect: (async () => {
+        connects += 1;
+        if (connects === 2) throw new Error('database went away');
+        return pool.connect();
+      }) as RequestsDb['connect'],
+    };
+    await quietly(() =>
+      expect(runRefund(depsFor(store, failingDb), input(141, '18.00', newKey()), 'stdio')).rejects.toThrow(
+        'database went away',
+      ),
+    );
+    expect(await rowsFor('141')).toMatchObject([{ status: 'in_progress', decision: 'AUTO_APPROVE' }]);
+    expect(await reconcileOrders(store, ['141'])).toEqual(['141:apply']);
+    expect(await rowsFor('141')).toMatchObject([{ status: 'succeeded', store_refund_id: '101' }]);
+    expect(store.refunds).toHaveLength(1);
+  });
+
+  it('lost answer before anything was recorded: absent -> failed; a new request refunds once', async () => {
+    const store = new FakeStore();
+    store.orders.set('142', delivered('142', 1800, '2026-11-13'));
+    store.answers.set('142', { outcome: 'unknown' }); // nothing recorded in the store
+    const first = await quietly(() => runRefund(depsFor(store), input(142, '18.00', newKey()), 'stdio'));
+    expect(summary(first)).toBe('unknown/WITHIN_AUTO_LIMIT');
+    expect(await reconcileOrders(store, ['142'])).toEqual(['142:apply']);
+    expect(await rowsFor('142')).toMatchObject([{ status: 'failed', reason_code: 'NOT_IN_STORE' }]);
+    store.answers.delete('142');
+    expect(summary(await runRefund(depsFor(store), input(142, '18.00', newKey()), 'stdio'))).toBe(
+      'succeeded/WITHIN_AUTO_LIMIT',
+    );
+    expect(store.refunds).toHaveLength(1);
+  });
+
+  it('two refunds carry one request id: reconcile changes nothing and the order stays locked', async () => {
+    const store = new FakeStore();
+    store.orders.set('143', delivered('143', 1800, '2026-11-13'));
+    store.lostAnswers.add('143');
+    await quietly(() => runRefund(depsFor(store), input(143, '18.00', newKey()), 'stdio'));
+    const [recorded] = store.refunds;
+    if (recorded === undefined) throw new Error('expected a refund');
+    store.refunds.push({ ...recorded, storeRefundId: '999' }); // e.g. a plugin that copied the refund
+    expect(await reconcileOrders(store, ['143'])).toEqual(['143:alert']);
+    expect(await rowsFor('143')).toMatchObject([{ status: 'unknown' }]);
+    expect(summary(await runRefund(depsFor(store), input(143, '18.00', newKey()), 'stdio'))).toBe('REFUND_PENDING');
   });
 
   it('leaves no connection checked out', async () => {
