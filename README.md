@@ -6,7 +6,7 @@ An MCP server that lets AI agents take real actions in a store, and enforces saf
 
 AI agents are good at deciding *what* to do. They should not be the last line of defence for *whether* an action is allowed. This gateway gives agents (Claude Code, Claude Desktop, n8n) a small set of well-defined tools, and puts validation, business rules, locking and an audit log in front of the real system: currently a WooCommerce store.
 
-> **Status: `request_refund` works and was tested live** on a real WooCommerce install with demo orders and a Supabase Postgres database, driven by Claude Code. Every refund request is checked against business rules in code, the order is re-read right before acting, duplicates are blocked in the database, larger refunds are held for a person, and every step is in an append-only audit log. **Not done yet:** automatic resolution of unclear store answers (next), `cancel_order`, human approval in Slack, and a Shopify adapter. See [Status and roadmap](#status-and-roadmap).
+> **Status: `request_refund` works and was tested live** on a real WooCommerce install with demo orders and a Supabase Postgres database, driven by Claude Code. Every refund request is checked against business rules in code, the order is re-read right before acting, duplicates are blocked in the database, larger refunds are held for a person, and every step is in an append-only audit log. Unclear store answers are finished later by an operator script that checks the store, never by a blind retry. **Not done yet:** `cancel_order` (next), human approval in Slack, and a Shopify adapter. See [Status and roadmap](#status-and-roadmap).
 
 **Demo video (91 s, English captions, no voice):** [youtu.be/lzIKX7VnKEQ](https://youtu.be/lzIKX7VnKEQ). Recorded live against the WooCommerce install and Supabase: an automatic refund, a blocked retry, a refused injection field, a refund held for a person, and the audit rows.
 
@@ -59,11 +59,11 @@ Every answer carries `status`, `decision`, `reason_code`, `replayed` and a fixed
 | `rejected` | Not allowed, e.g. `NOT_DELIVERED`, `ALREADY_REFUNDED`, `OUTSIDE_RETURN_WINDOW`, or `ORDER_NOT_FOUND` | Do not retry the same request |
 | `pending_approval` | Above the auto-approve limit; nothing is refunded and the order is locked | Do not retry |
 | `failed` | The store refused the refund; nothing was refunded | A new try needs a new key |
-| `unknown` | The store did not confirm. It is **never retried blindly** | Do not retry: the gateway must check the store |
+| `unknown` | The store did not confirm. It is **never retried blindly**; see [Unclear store answers](#unclear-store-answers-reconciliation) | Do not retry: the gateway must check the store |
 | `cancelled` | An operator cancelled a held request | A new request needs a new key |
 | `in_progress` | Only in a replay: the first call is still running or was interrupted | Do not retry: a person must check it |
 
-Errors (`ok: false`): `REFUND_PENDING` (another request for this order is still open), `IDEMPOTENCY_KEY_REUSED` (same key, other values), `STORE_UNAVAILABLE` (the order could not be read; nothing was sent), `INTERNAL_ERROR` (for example the database is down; if saving fails after the store call, the request stays open and its order locked until a person checks it). The texts say "recorded in the store", never "money returned": a store refund is a record. Demo orders have no payment gateway, so no real payment is reversed.
+Errors (`ok: false`): `REFUND_PENDING` (another request for this order is still open), `IDEMPOTENCY_KEY_REUSED` (same key, other values), `STORE_UNAVAILABLE` (the order could not be read; nothing was sent), `INTERNAL_ERROR` (for example the database is down; if saving fails after the store call, the request stays open and its order locked until `npm run requests:reconcile` finishes it). The texts say "recorded in the store", never "money returned": a store refund is a record. Demo orders have no payment gateway, so no real payment is reversed.
 
 ### Safety layers
 
@@ -72,12 +72,12 @@ Errors (`ok: false`): `REFUND_PENDING` (another request for this order is still 
 | Strict input | No free text; extra fields refused by the SDK; amounts parsed strictly (`"1,50"` is rejected, while WooCommerce itself saved it as 150.00) |
 | Claim first | The request is in Postgres before the store is touched. A unique key per store and one open request per order are database constraints |
 | Live state | The order is re-read right before the decision; after a full refund, another request for the same order is rejected as `ALREADY_REFUNDED`, even with a new key |
-| Policy in code | A pure, tested function. Rules live in a reviewed JSON file; the server refuses to start if the file is invalid. The policy version (label + file hash) is stored with every decision |
+| Policy in code | A pure, tested function. Rules live in a versioned JSON file; the server refuses to start if the file is invalid. The policy version (label + file hash) is stored with every decision |
 | Decision before action | The store is only called after the decision is committed |
-| Three outcomes | A store call ends as created, refused, or `unknown`. A lost answer becomes `unknown` and keeps the order locked instead of being retried |
+| Three outcomes | A store call ends as created, refused, or `unknown`. A lost answer becomes `unknown` and keeps the order locked instead of being retried, until reconciliation finishes it from what the store shows |
 | Split keys | Reads use a read-only WooCommerce key; only the refund call uses the Read/Write key |
 | Fixed store payload | The refund amount is built from cents; the store reason is a fixed text with the gateway's request id. No model or customer text is written into the store |
-| Audit | Every decision, store result, replay and cancel is in `gateway.audit_log`, which the app role cannot change or delete |
+| Audit | Every decision, store result, replay, cancel and reconciliation is in `gateway.audit_log`, which the app role cannot change or delete |
 
 ### Evidence
 
@@ -121,6 +121,23 @@ In **Windows PowerShell 5.1** the inner quotes are dropped and the Inspector sen
 ### Requests held for a person
 
 Until Slack approval exists, a held request (`pending_approval`) keeps its order locked. `npm run requests:cancel-pending` lists this store's held requests (request id, order, amount, time; no customer data), asks you to type `yes`, and cancels each one together with its audit entry in one transaction. It runs as the restricted app role and sends nothing to the store. This is an operator action, not an approval.
+
+### Unclear store answers (reconciliation)
+
+A request can stay open without a clear end: the store did not confirm the refund (`unknown`), or the process stopped between the claim and the last step (`in_progress`). Its order stays locked. `npm run requests:reconcile` finishes these requests from what the store shows:
+
+- It only looks at this store's `unknown` and `in_progress` refund requests that have not changed for **15 minutes**, measured on the database clock, so a request that may still be running is left alone.
+- It is built **without the write key**, so it cannot create a refund. It looks up the gateway's request id in the order's refunds with the read-only key.
+- It prints a plan, asks you to type `yes`, and saves each change in its own transaction together with its audit entry (`execution`, outcome `reconciled:found` / `reconciled:absent` / `reconciled:interrupted`, actor `script:reconcile`).
+
+| The store shows | The request becomes |
+|---|---|
+| One refund with our request id | `succeeded` with the store refund id (a different amount is printed as a `WARNING`) |
+| No refund with our request id, and the order is still there | `failed` with `NOT_IN_STORE`; `INTERRUPTED` if the process stopped before a decision, so nothing was ever sent |
+| Two or more refunds with our request id, or a refund for a request that never got a decision | No change. An `ALERT` line names the store refunds; a person must check |
+| No certain answer (store down, order gone) | No change. Run it again later |
+
+The exit code is 1 only for an `ALERT` or an error; requests left for later still exit 0. It does not run by itself: an operator runs it, and that is how the `unknown` answer's "the gateway will check the store" happens. Tested end to end with a lost store answer (the refund recorded, the answer lost): after reconciliation there is exactly one refund and one `succeeded` row, and a replay answers `succeeded`. The script was also run by hand against a WooCommerce 11.1.2 test install; on the live Supabase database it has only run with nothing to do.
 
 ## Architecture
 
@@ -264,6 +281,7 @@ Run `npm run build` again after every code change and restart Claude Code. Claud
 | `npm run app-password:rotate` | Set a new random password for the app role and update `.env` (needs `.env.admin`) |
 | `npm run db:selftest` | Check the app role's permissions on the live database; always rolled back |
 | `npm run requests:cancel-pending` | List this store's refund requests waiting for a person and cancel them after `yes`, each with its audit entry |
+| `npm run requests:reconcile` | Finish this store's unclear refund requests from what the store shows (read key only), after `yes`, each with its audit entry |
 | `npm run woo-write-key:status` | Read-only: is the write key in `.env`, and does it look right? |
 | `npm run woo-write-key:set` | Ask for the write key and secret with a hidden prompt and write them to `.env` |
 | `npm run woo:selftest` | Check on the live store that the read key is read-only and the write key can write; changes nothing |
@@ -284,7 +302,7 @@ Unit tests (Vitest) cover the security-critical logic, and run on every push via
 - **Hidden prompt:** paste, typing, Enter, cancel and Backspace handling; terminal paste markers and control characters are removed
 - **Key permission probe:** how the store's answers are judged for a read-only key and for a write key, using answers recorded from a real WooCommerce store
 
-Integration tests run the database layer and the refund flow (including the 10-way race) against a real local Postgres as the restricted app role. They are opt-in and refuse to run against anything but a local database, because the audit log is append-only. The two self-tests (`npm run db:selftest`, `npm run woo:selftest`) need a real database and a real store, so they are run manually and not in CI yet.
+Integration tests run the database layer and the refund flow (including the 10-way race and a lost store answer finished by reconciliation) against a real local Postgres as the restricted app role. They are opt-in and refuse to run against anything but a local database, because the audit log is append-only. The two self-tests (`npm run db:selftest`, `npm run woo:selftest`) need a real database and a real store, so they are run manually and not in CI yet.
 
 ## Project structure
 
@@ -295,14 +313,14 @@ src/
   server.ts           MCP server factory (registers tools)
   runtime.ts          built once per process: policy, adapter, pool; request_refund on/off
   config.ts           env loading + validation (fail fast)
-  actions/            refund flow: input schema, request hash, answers, runRefund
+  actions/            refund flow: input schema, request hash, answers, runRefund, reconciliation plan
   policy/             policy file loader + the pure refund policy
   store/              platform-neutral StoreAdapter interface
   db/
     dbSettings.ts     database settings (pure) + pool options (verified TLS)
     dbConfig.ts       settings for scripts (fail fast)
     pool.ts           connection pool for scripts
-    refundRequests.ts claim, steps, replays and cancels, each with its audit entry
+    refundRequests.ts claim, steps, replays, cancels and reconciliation, each with its audit entry
     scram.ts          SCRAM-SHA-256 verifier + password generator
   http/
     auth.ts           constant-time bearer token check
@@ -315,12 +333,13 @@ src/
     set-app-password.ts   app role password rotation (admin)
     selftest-db.ts        permission self-test (runs as the app role)
     cancel-pending.ts     cancel refund requests waiting for a person
+    reconcile.ts          finish unclear refund requests from what the store shows (read key only)
     set-woo-write-key.ts  store write key via hidden prompt (admin)
     selftest-woo.ts       key permission self-test on the live store
     promptSecret.ts       hidden terminal input
     envFile.ts            safe .env line changes
     check-db.ts, check-woo.ts, check-adapter.ts   manual read-only checks
-config/policy.json    refund rules + store settings (reviewed like code)
+config/policy.json    refund rules + store settings (versioned)
 migrations/           plain SQL, forward-only, checksummed
 docs/database.md      database design, decisions, known limits
 test/                 Vitest unit tests + opt-in database integration tests
@@ -336,7 +355,7 @@ test/                 Vitest unit tests + opt-in database integration tests
 | **Done** | Separate read and write store keys with a live self-test; platform-neutral `StoreAdapter` for WooCommerce |
 | **Done** | Policy engine in code with a versioned rules file |
 | **Done** | `request_refund` on WooCommerce: claim, live re-read, policy, lock, replay, audit; race-tested; tested live |
-| **In progress** | Reconciliation: resolve `unknown` and interrupted requests by checking the store, never by a blind retry |
+| **Done** | Reconciliation: `unknown` and interrupted requests are finished from what the store shows (operator script, read key only), never by a blind retry |
 | Planned | `cancel_order` on WooCommerce |
 | Planned | Shopify adapter: the same `request_refund` and policy, only the configuration changes |
 | Planned | Human approval in Slack (approve, deny, expire), a `get_action_status` tool, attack tests |
@@ -349,7 +368,9 @@ Out of scope: multi-tenant hosting, a web dashboard, a third store platform, ref
 ## Known limits
 
 - A request held for a person keeps its order locked until Slack approval exists; until then only `npm run requests:cancel-pending` releases it.
-- An `unknown` store answer, or a crash between the claim and the last step, keeps the request open and the order locked until reconciliation is built. This is on purpose: it is never retried blindly.
+- An `unknown` store answer, or a crash between the claim and the last step, keeps the request open and the order locked until an operator runs `npm run requests:reconcile`, at least 15 minutes later. This is on purpose: it is never retried blindly.
+- If a process stalls for more than 15 minutes exactly while sending a refund (for example a laptop going to sleep mid-request), the refund could still reach the store after reconciliation marked the request `failed`. Very unlikely, but possible.
+- Two store refunds with the same request id, or an order that is gone, keep the request open and the order locked. There is no operator tool for these yet, only SQL as the database admin.
 - `timeZone` in `config/policy.json` must be kept equal to the store's setting by hand.
 - An agent that keeps sending new keys can get further small refunds on the same order only while the total stays within the $25 auto-approve limit.
 - The `actor` in the audit log is the transport (`stdio` / `http`) or the script name, not a verified person. The HTTP transport has one shared bearer token.
