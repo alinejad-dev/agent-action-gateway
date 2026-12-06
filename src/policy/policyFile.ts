@@ -22,6 +22,10 @@ const KNOWN_STATUSES = [
   'failed',
 ] as const satisfies readonly OrderStatus[];
 
+// The only statuses a cancel can ever be allowed from. Never completed (the goods are out), refunded,
+// failed or cancelled: WooCommerce itself cancels from any status (measured), so the limit lives here.
+const CANCELLABLE_STATUSES = ['pending', 'on_hold', 'processing'] as const satisfies readonly OrderStatus[];
+
 /** True if Intl knows this time zone (IANA name like "Europe/Istanbul", "UTC", or an offset like "+03:00"). */
 export function isKnownTimeZone(value: string): boolean {
   try {
@@ -45,6 +49,13 @@ const RefundRulesSchema = z.strictObject({
   allowPartialRefunds: z.boolean(),
 });
 
+const CancelRulesSchema = z.strictObject({
+  cancellableStatuses: z
+    .array(z.enum(CANCELLABLE_STATUSES))
+    .min(1)
+    .refine((list) => new Set(list).size === list.length, 'a status is listed twice'),
+});
+
 const StoreSettingsSchema = z.strictObject({
   // Which store this server acts on. Saved as store_id in every database row, so it uses the same
   // pattern as the database CHECK in migrations/001_init.sql.
@@ -57,6 +68,7 @@ const StoreSettingsSchema = z.strictObject({
 const PolicyFileSchema = z.strictObject({
   policyVersion: z.string().regex(/^[A-Za-z0-9._-]{1,40}$/, 'letters, digits, ".", "_" or "-" (1-40)'),
   refund: RefundRulesSchema,
+  cancel: CancelRulesSchema,
   store: StoreSettingsSchema,
 });
 
@@ -68,10 +80,16 @@ export type RefundPolicy = Readonly<
   }
 >;
 
+/** What the cancel policy sees. Same policyVersion as the refund rules (one file, one version). */
+export type CancelPolicy = Readonly<{
+  cancellableStatuses: readonly OrderStatus[];
+  policyVersion: string;
+}>;
+
 /** Store settings for the adapter (not business rules: the policy never sees them). */
 export type StoreSettings = Readonly<z.infer<typeof StoreSettingsSchema>>;
 
-export type LoadedPolicy = Readonly<{ refund: RefundPolicy; store: StoreSettings }>;
+export type LoadedPolicy = Readonly<{ refund: RefundPolicy; cancel: CancelPolicy; store: StoreSettings }>;
 
 export class PolicyFileError extends Error {
   constructor(readonly problems: readonly string[]) {
@@ -99,12 +117,17 @@ export function parsePolicyFile(text: string): LoadedPolicy {
   // The hash changes with every edit, so an audit row can't point to rules that were changed
   // without a new label.
   const hash = createHash('sha256').update(normalized, 'utf8').digest('hex').slice(0, 12);
-  const { policyVersion, refund, store } = parsed.data;
+  const { policyVersion, refund, cancel, store } = parsed.data;
+  const version = `${policyVersion}+${hash}`;
   return Object.freeze({
     refund: Object.freeze({
       ...refund,
       refundableStatuses: Object.freeze([...refund.refundableStatuses]),
-      policyVersion: `${policyVersion}+${hash}`,
+      policyVersion: version,
+    }),
+    cancel: Object.freeze({
+      cancellableStatuses: Object.freeze([...cancel.cancellableStatuses]),
+      policyVersion: version,
     }),
     store: Object.freeze({ ...store }),
   });

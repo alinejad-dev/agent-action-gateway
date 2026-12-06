@@ -47,7 +47,7 @@ There is **no free-text field**. The input schema is strict, so an extra field s
 6. **Result saved:** the store's answer and its audit entry are committed in one transaction.
 7. **Answer:** built only from the stored row, so a replay can never say something different from the first call.
 
-Current rules (`policyVersion` `2026-11-24.2`): the order must be paid, `completed` and delivered (a delivery date in the order's meta), within 30 days of delivery, in USD, and the amount may not exceed what is left to refund. Up to **$25** is refunded automatically; above that a person must approve. The $25 limit counts every earlier refund on the order, so a large refund cannot be split into small automatic ones.
+Current rules (`policyVersion` `2026-12-06.1`): the order must be paid, `completed` and delivered (a delivery date in the order's meta), within 30 days of delivery, in USD, and the amount may not exceed what is left to refund. Up to **$25** is refunded automatically; above that a person must approve. The $25 limit counts every earlier refund on the order, so a large refund cannot be split into small automatic ones.
 
 ### Answers
 

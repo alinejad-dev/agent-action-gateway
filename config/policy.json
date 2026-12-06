@@ -1,5 +1,5 @@
 {
-  "policyVersion": "2026-11-24.2",
+  "policyVersion": "2026-12-06.1",
   "refund": {
     "currency": "USD",
     "autoApproveMaxCents": 2500,
@@ -7,6 +7,9 @@
     "timeZone": "UTC",
     "refundableStatuses": ["completed"],
     "allowPartialRefunds": true
+  },
+  "cancel": {
+    "cancellableStatuses": ["pending", "on_hold", "processing"]
   },
   "store": {
     "storeId": "lumio-demo",

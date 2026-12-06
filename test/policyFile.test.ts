@@ -18,6 +18,9 @@ function validFile(): Record<string, any> {
       refundableStatuses: ['completed'],
       allowPartialRefunds: true,
     },
+    cancel: {
+      cancellableStatuses: ['pending', 'on_hold', 'processing'],
+    },
     store: {
       storeId: 'lumio-demo',
       deliveredMetaKey: 'lumio_delivered_date',
@@ -48,7 +51,11 @@ describe('the committed config/policy.json', () => {
       refundableStatuses: ['completed'],
       allowPartialRefunds: true,
     });
-    expect(policy.refund.policyVersion).toMatch(/^2026-11-24\.2\+[0-9a-f]{12}$/);
+    expect(policy.refund.policyVersion).toMatch(/^2026-12-06\.1\+[0-9a-f]{12}$/);
+    expect(policy.cancel).toEqual({
+      cancellableStatuses: ['pending', 'on_hold', 'processing'], // never completed (P2-5)
+      policyVersion: policy.refund.policyVersion,
+    });
     expect(policy.store).toEqual({
       storeId: 'lumio-demo',
       deliveredMetaKey: 'lumio_delivered_date',
@@ -73,6 +80,8 @@ describe('parsePolicyFile', () => {
     expect(Object.isFrozen(policy)).toBe(true);
     expect(Object.isFrozen(policy.refund)).toBe(true);
     expect(Object.isFrozen(policy.refund.refundableStatuses)).toBe(true);
+    expect(Object.isFrozen(policy.cancel)).toBe(true);
+    expect(Object.isFrozen(policy.cancel.cancellableStatuses)).toBe(true);
     expect(Object.isFrozen(policy.store)).toBe(true);
   });
 
@@ -81,6 +90,27 @@ describe('parsePolicyFile', () => {
     const a = parsePolicyFile(text).refund.policyVersion;
     expect(a).toMatch(/^test-1\+[0-9a-f]{12}$/);
     expect(parsePolicyFile(text).refund.policyVersion).toBe(a);
+  });
+
+  it('gives refund and cancel the same version (one file, one version)', () => {
+    const policy = parsePolicyFile(JSON.stringify(validFile()));
+    expect(policy.cancel.policyVersion).toBe(policy.refund.policyVersion);
+    expect('refundableStatuses' in policy.cancel).toBe(false);
+    expect('cancellableStatuses' in policy.refund).toBe(false);
+  });
+
+  it('gives a new version when only a cancel rule changes', () => {
+    const changed = validFile();
+    changed.cancel.cancellableStatuses = ['pending'];
+    const before = parsePolicyFile(JSON.stringify(validFile())).cancel.policyVersion;
+    const after = parsePolicyFile(JSON.stringify(changed)).cancel.policyVersion;
+    expect(after).not.toBe(before);
+  });
+
+  it('accepts a shorter cancel status list', () => {
+    const file = validFile();
+    file.cancel.cancellableStatuses = ['on_hold'];
+    expect(parsePolicyFile(JSON.stringify(file)).cancel.cancellableStatuses).toEqual(['on_hold']);
   });
 
   it('gives a new version when a rule changes but the label does not', () => {
@@ -130,6 +160,10 @@ describe('parsePolicyFile', () => {
     expect(problemsOf('[]')[0]).toMatch(/^\(top level\): /);
   });
 
+  const cancelStatuses = (value: unknown) => (file: Record<string, any>) => {
+    file.cancel.cancellableStatuses = value;
+  };
+
   // [name, change, path that must be named in the problem]
   const invalid: Array<[string, (file: Record<string, any>) => void, string]> = [
     ['unknown top-level field', (f) => { f.extra = 1; }, '(top level)'],
@@ -137,6 +171,8 @@ describe('parsePolicyFile', () => {
     ['unknown field in store', (f) => { f.store.apiKey = 'x'; }, 'store'],
     ['missing refund section', (f) => { delete f.refund; }, 'refund'],
     ['missing store section', (f) => { delete f.store; }, 'store'],
+    ['missing cancel section', (f) => { delete f.cancel; }, 'cancel'],
+    ['unknown field in cancel', (f) => { f.cancel.autoCancelPaid = true; }, 'cancel'],
     ['missing policyVersion', (f) => { delete f.policyVersion; }, 'policyVersion'],
     ['empty policyVersion', (f) => { f.policyVersion = ''; }, 'policyVersion'],
     ['policyVersion with a space', (f) => { f.policyVersion = 'v 1'; }, 'policyVersion'],
@@ -160,6 +196,15 @@ describe('parsePolicyFile', () => {
     ['status "other"', (f) => { f.refund.refundableStatuses = ['other']; }, 'refund.refundableStatuses.0'],
     ['WooCommerce spelling "on-hold"', (f) => { f.refund.refundableStatuses = ['on-hold']; }, 'refund.refundableStatuses.0'],
     ['status listed twice', (f) => { f.refund.refundableStatuses = ['completed', 'completed']; }, 'refund.refundableStatuses'],
+    ['empty cancel status list', cancelStatuses([]), 'cancel.cancellableStatuses'],
+    ['cancel from "completed"', cancelStatuses(['completed']), 'cancel.cancellableStatuses.0'],
+    ['cancel from "cancelled"', cancelStatuses(['cancelled']), 'cancel.cancellableStatuses.0'],
+    ['cancel from "refunded"', cancelStatuses(['refunded']), 'cancel.cancellableStatuses.0'],
+    ['cancel from "failed"', cancelStatuses(['failed']), 'cancel.cancellableStatuses.0'],
+    ['cancel from "other"', cancelStatuses(['other']), 'cancel.cancellableStatuses.0'],
+    ['cancel WooCommerce spelling "on-hold"', cancelStatuses(['on-hold']), 'cancel.cancellableStatuses.0'],
+    ['cancel status listed twice', cancelStatuses(['pending', 'pending']), 'cancel.cancellableStatuses'],
+    ['cancel statuses as a string', cancelStatuses('pending'), 'cancel.cancellableStatuses'],
     ['partial flag as a string', (f) => { f.refund.allowPartialRefunds = 'yes'; }, 'refund.allowPartialRefunds'],
     ['missing storeId', (f) => { delete f.store.storeId; }, 'store.storeId'],
     ['empty storeId', (f) => { f.store.storeId = ''; }, 'store.storeId'],
