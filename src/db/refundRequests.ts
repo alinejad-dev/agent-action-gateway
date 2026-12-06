@@ -1,4 +1,5 @@
 // Database access for refund requests: claim, row changes with their audit entry, replay.
+// The shared helpers (singleRow, inTransaction, insertAudit, ...) are exported for cancelRequests.ts.
 // Takes the pool as an argument (no import of pool.ts or dbConfig.ts, which exit the process),
 // so the server can pass its own pool. No transaction is ever open while the store is called:
 // each function below is one short statement or one short transaction.
@@ -36,7 +37,7 @@ export function classifyUniqueViolation(error: unknown): UniqueViolation | null 
   return null;
 }
 
-const STATUSES: readonly RequestStatus[] = [
+export const STATUSES: readonly RequestStatus[] = [
   'in_progress',
   'rejected',
   'pending_approval',
@@ -45,9 +46,9 @@ const STATUSES: readonly RequestStatus[] = [
   'unknown',
   'cancelled',
 ];
-const DECISIONS: readonly Decision[] = ['AUTO_APPROVE', 'NEEDS_APPROVAL', 'REJECT'];
+export const DECISIONS: readonly Decision[] = ['AUTO_APPROVE', 'NEEDS_APPROVAL', 'REJECT'];
 
-function badColumn(column: string, where = 'rowFromDb'): never {
+export function badColumn(column: string, where = 'rowFromDb'): never {
   throw new Error(`${where}: unexpected value in column ${column}`);
 }
 
@@ -119,7 +120,7 @@ export type ClaimResult =
   | { outcome: 'key_reused' } // same key, other values: nothing saved
   | { outcome: 'pending' }; // another request for this order is still open: nothing saved
 
-function singleRow(rows: readonly Record<string, unknown>[], what: string): Record<string, unknown> {
+export function singleRow(rows: readonly Record<string, unknown>[], what: string): Record<string, unknown> {
   const [row] = rows;
   if (rows.length !== 1 || row === undefined) {
     throw new Error(`${what}: expected exactly 1 row, got ${rows.length}`);
@@ -184,7 +185,7 @@ export async function readByKey(
 }
 
 /** One short transaction. A client in an unknown state is destroyed, never returned to the pool. */
-async function inTransaction<T>(db: RequestsDb, work: (client: PoolClient) => Promise<T>): Promise<T> {
+export async function inTransaction<T>(db: RequestsDb, work: (client: PoolClient) => Promise<T>): Promise<T> {
   const client = await db.connect();
   let destroy: Error | undefined;
   try {
@@ -242,18 +243,21 @@ export async function recordStep(db: RequestsDb, step: RefundStep): Promise<Stor
     }
     const row = rowFromDb(singleRow(updated.rows, 'recordStep'));
     const { audit } = step;
-    await insertAudit(client, step.id, audit.eventType, audit.outcome, audit.actor ?? null, audit.detail);
+    const actor = audit.actor ?? null;
+    await insertAudit(client, REFUND_TOOL, step.id, audit.eventType, audit.outcome, actor, audit.detail);
     return row;
   });
 }
 
 /** Audit entry for a replay (same key, same values). actor = who called again. */
 export async function recordReplay(db: RequestsDb, row: StoredRefundRequest, actor: string): Promise<void> {
-  await insertAudit(db, row.id, 'replay', row.status, actor, {});
+  await insertAudit(db, REFUND_TOOL, row.id, 'replay', row.status, actor, {});
 }
 
-async function insertAudit(
+/** One audit row, values copied from the request row. tool: REFUND_TOOL or CANCEL_TOOL. */
+export async function insertAudit(
   db: Pick<Pool, 'query'> | PoolClient,
+  tool: string,
   requestId: string,
   eventType: 'decision' | 'execution' | 'replay',
   outcome: string | null,
@@ -263,7 +267,7 @@ async function insertAudit(
   const result = await db.query(INSERT_AUDIT, [
     requestId,
     eventType,
-    REFUND_TOOL,
+    tool,
     outcome,
     actor,
     JSON.stringify(detail),
@@ -334,7 +338,7 @@ export async function cancelPendingRefund(
       return { outcome: 'not_pending' };
     }
     const row = rowFromDb(singleRow(updated.rows, 'cancelPendingRefund'));
-    await insertAudit(client, request.id, 'decision', 'cancelled', CANCEL_PENDING_ACTOR, {
+    await insertAudit(client, REFUND_TOOL, request.id, 'decision', 'cancelled', CANCEL_PENDING_ACTOR, {
       step: 'cancel-pending',
     });
     return { outcome: 'cancelled', row };
