@@ -26,8 +26,8 @@ const runtime = startRuntime(
   'http',
 );
 
-// Fresh McpServer per request (stateless); the refund tool's dependencies are shared.
-const handler = createMcpHandler(() => createServer(runtime.refundTool));
+// Fresh McpServer per request (stateless); the action tools' dependencies are shared.
+const handler = createMcpHandler(() => createServer(runtime.refundTool, runtime.cancelTool));
 const nodeHandler = toNodeHandler(handler);
 const validateHost = hostHeaderValidation(ALLOWED_HOSTS);
 const validateOrigin = localhostOriginValidation(); // requests without Origin (n8n) pass

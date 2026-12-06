@@ -2,15 +2,17 @@
 // the policy, the store adapter and the database pool. createServer runs once per HTTP request,
 // so none of this may be created there. This file does not import config.ts (which reads .env and
 // exits): the entry points pass the values in, so createRuntime is testable without a .env file.
+import type { CancelFlowDeps } from './actions/cancelFlow.js';
 import type { Actor, RefundFlowDeps } from './actions/refundFlow.js';
 import { createPool, resolveDbSettings, type DbSettings, type DbSettingsResult } from './db/dbSettings.js';
 import { DEFAULT_POLICY_PATH, loadPolicy, PolicyFileError, type LoadedPolicy } from './policy/policyFile.js';
+import type { CancelToolDeps } from './tools/cancelOrder.js';
 import type { RefundToolDeps } from './tools/requestRefund.js';
 import { createWooAdapter } from './woo/adapter.js';
 import type { WooKeyPair } from './woo/keys.js';
 import type { FetchLike } from './woo/request.js';
 
-/** Whether request_refund can be offered. It needs BOTH the write key and the database. */
+/** Whether request_refund and cancel_order can be offered. Both need the write key AND the database. */
 export type RefundSetup =
   | { state: 'enabled'; writeKeys: WooKeyPair; settings: DbSettings }
   | { state: 'off'; reason: string }
@@ -45,9 +47,11 @@ export type RuntimeOptions = Readonly<{
 
 export type Runtime = Readonly<{
   policy: LoadedPolicy;
-  /** The flow's dependencies without the actor, or null when request_refund is off. */
+  /** The flow's dependencies without the actor, or null when the action tools are off. */
   refund: RefundFlowDeps | null;
-  /** One line for stderr: whether request_refund is on, and why not. No secrets. */
+  /** Same rule as refund: both are on or both are off. They share the pool and the adapter. */
+  cancel: CancelFlowDeps | null;
+  /** One line for stderr: whether the action tools are on, and why not. No secrets. */
   notice: string;
   /** Closes the database pool, if there is one. */
   close: () => Promise<void>;
@@ -73,8 +77,8 @@ export function createRuntime(options: RuntimeOptions): RuntimeResult {
     return { ok: false, header: 'Invalid database configuration. Check your .env file:', problems: setup.problems };
   }
   if (setup.state === 'off') {
-    const notice = `request_refund is off: ${setup.reason} (read-only tools only)`;
-    return { ok: true, runtime: { policy, refund: null, notice, close: async () => {} } };
+    const notice = `request_refund and cancel_order are off: ${setup.reason} (read-only tools only)`;
+    return { ok: true, runtime: { policy, refund: null, cancel: null, notice, close: async () => {} } };
   }
 
   const pool = createPool(setup.settings); // does not connect yet: the first request does
@@ -93,15 +97,17 @@ export function createRuntime(options: RuntimeOptions): RuntimeResult {
     storeId: policy.store.storeId,
     now: () => new Date(),
   });
-  const notice = `request_refund is on (store ${policy.store.storeId}, database ${setup.settings.host})`;
-  return { ok: true, runtime: { policy, refund, notice, close: () => pool.end() } };
+  const cancel = Object.freeze({ db: pool, adapter, policy: policy.cancel, storeId: policy.store.storeId });
+  const notice =
+    `request_refund and cancel_order are on (store ${policy.store.storeId}, database ${setup.settings.host})`;
+  return { ok: true, runtime: { policy, refund, cancel, notice, close: () => pool.end() } };
 }
 
-/** For the entry points: prints the notice, or the problems and exits. Returns the tool's dependencies. */
+/** For the entry points: prints the notice, or the problems and exits. Returns the tools' dependencies. */
 export function startRuntime(
   options: RuntimeOptions,
   actor: Actor,
-): { refundTool: RefundToolDeps | null; close: () => Promise<void> } {
+): { refundTool: RefundToolDeps | null; cancelTool: CancelToolDeps | null; close: () => Promise<void> } {
   const result = createRuntime(options);
   if (!result.ok) {
     console.error(result.header);
@@ -114,5 +120,6 @@ export function startRuntime(
   const { runtime } = result;
   console.error(runtime.notice);
   const refundTool = runtime.refund === null ? null : Object.freeze({ flow: runtime.refund, actor });
-  return { refundTool, close: runtime.close };
+  const cancelTool = runtime.cancel === null ? null : Object.freeze({ flow: runtime.cancel, actor });
+  return { refundTool, cancelTool, close: runtime.close };
 }

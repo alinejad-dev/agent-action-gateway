@@ -106,9 +106,41 @@ describe('createRuntime', () => {
     expect(now).toBeGreaterThanOrEqual(before);
     expect(now).toBeLessThanOrEqual(Date.now());
     expect(Object.isFrozen(refund)).toBe(true);
-    expect(runtime.notice).toBe('request_refund is on (store lumio-demo, database db.example.test)');
+    expect(runtime.notice).toBe(
+      'request_refund and cancel_order are on (store lumio-demo, database db.example.test)',
+    );
     await runtime.close(); // ends the pool (it never connected)
     await expect(refund.db.query('select 1')).rejects.toThrow('Cannot use a pool after calling end on the pool');
+  });
+
+  it('enabled: cancel_order gets the cancel policy and shares the pool and the adapter with refund', async () => {
+    const result = createRuntime(options());
+    if (!result.ok) throw new Error('expected ok');
+    const { cancel, refund, policy } = result.runtime;
+    if (cancel === null || refund === null) throw new Error('expected both action tools to be on');
+    expect(cancel.policy).toBe(policy.cancel);
+    expect(cancel.policy).toEqual(loadPolicy().cancel);
+    expect(cancel.storeId).toBe('lumio-demo');
+    expect(cancel.db).toBe(refund.db);
+    expect(cancel.adapter).toBe(refund.adapter);
+    expect(Object.keys(cancel).sort()).toEqual(['adapter', 'db', 'policy', 'storeId']);
+    expect(Object.isFrozen(cancel)).toBe(true);
+    await result.runtime.close();
+  });
+
+  it('enabled: cancels with the write key', async () => {
+    const calls: { url: URL; method: string | undefined }[] = [];
+    const fetchImpl: FetchLike = async (url, init) => {
+      calls.push({ url, method: init.method });
+      return new Response('{}', { status: 500 });
+    };
+    const result = createRuntime(options({ fetchImpl }));
+    if (!result.ok || result.runtime.cancel === null) throw new Error('expected the cancel tool to be on');
+    await result.runtime.cancel.adapter.cancelOrder({ orderId: '26', requestId: REQUEST_ID });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.method).toBe('PUT');
+    expect(calls[0]?.url.searchParams.get('oauth_consumer_key')).toBe(WRITE_KEYS.key);
+    await result.runtime.close();
   });
 
   it('enabled: reads with the read key and refunds with the write key and the policy flags', async () => {
@@ -149,9 +181,11 @@ describe('createRuntime', () => {
     const result = createRuntime(options({ writeKeys: null, env: {} }));
     if (!result.ok) throw new Error('expected ok');
     expect(result.runtime.refund).toBeNull();
+    expect(result.runtime.cancel).toBeNull();
     expect(result.runtime.policy).toEqual(loadPolicy());
     expect(result.runtime.notice).toBe(
-      'request_refund is off: no store write key and no database are configured (read-only tools only)',
+      'request_refund and cancel_order are off: no store write key and no database are configured ' +
+        '(read-only tools only)',
     );
     await expect(result.runtime.close()).resolves.toBeUndefined();
   });
@@ -204,12 +238,15 @@ describe('startRuntime', () => {
     return stderr.mock.calls.map((call) => call.map(String).join(' ')).join('\n');
   }
 
-  it('enabled: prints the notice and returns the tool with the given transport as actor', async () => {
+  it('enabled: prints the notice and returns both tools with the given transport as actor', async () => {
     const started = startRuntime(options(), 'http');
     expect(started.refundTool?.actor).toBe('http');
     expect(started.refundTool?.flow.storeId).toBe('lumio-demo');
     expect(Object.isFrozen(started.refundTool)).toBe(true);
-    expect(printed()).toBe('request_refund is on (store lumio-demo, database db.example.test)');
+    expect(started.cancelTool?.actor).toBe('http');
+    expect(started.cancelTool?.flow.policy).toEqual(loadPolicy().cancel);
+    expect(Object.isFrozen(started.cancelTool)).toBe(true);
+    expect(printed()).toBe('request_refund and cancel_order are on (store lumio-demo, database db.example.test)');
     expect(exit).not.toHaveBeenCalled();
     await started.close();
   });
@@ -217,7 +254,10 @@ describe('startRuntime', () => {
   it('off: prints why and returns no tool', () => {
     const started = startRuntime(options({ writeKeys: null }), 'stdio');
     expect(started.refundTool).toBeNull();
-    expect(printed()).toBe('request_refund is off: no store write key is configured (read-only tools only)');
+    expect(started.cancelTool).toBeNull();
+    expect(printed()).toBe(
+      'request_refund and cancel_order are off: no store write key is configured (read-only tools only)',
+    );
   });
 
   it('broken: prints the header and each problem, then exits with 1, without printing a secret', () => {
