@@ -5,9 +5,11 @@ import {
   claimRefund,
   classifyUniqueViolation,
   listPendingRefunds,
+  listReconcileCandidates,
   readByKey,
   recordReplay,
   recordStep,
+  RECONCILE_ACTOR,
   REFUND_TOOL,
   rowFromDb,
   type RefundClaim,
@@ -541,6 +543,169 @@ describe('cancelPendingRefund', () => {
 
   it('the actor of a script cancel is fixed', () => {
     expect(CANCEL_PENDING_ACTOR).toBe('script:cancel-pending');
+  });
+});
+
+const UPDATED_AT = new Date('2026-12-06T08:00:00.000Z');
+
+function openDbRow(extra: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    id: ID,
+    order_id: '20',
+    status: 'unknown',
+    decision: 'AUTO_APPROVE',
+    reason_code: 'WITHIN_AUTO_LIMIT',
+    policy_version: '2026-11-24.2+2bbc3f6d69fc',
+    amount_cents: 1800,
+    currency: 'USD',
+    updated_at: UPDATED_AT,
+    old: true,
+    ...extra,
+  };
+}
+
+describe('listReconcileCandidates', () => {
+  it('reads open unknown/in_progress refunds in one statement: old rows listed, recent ones counted', async () => {
+    const other = '2c5f39cb-3fb2-42e3-994e-1127e4ddb538';
+    const interrupted = openDbRow({
+      id: other,
+      order_id: '22',
+      status: 'in_progress',
+      decision: null,
+      reason_code: null,
+      policy_version: null,
+    });
+    const fake = fakeDb([{ rows: [openDbRow(), interrupted, openDbRow({ old: false }), openDbRow({ old: false })] }]);
+    const list = await listReconcileCandidates(fake.db, { storeId: 'lumio-demo', minAgeSeconds: 900 });
+    expect(list).toEqual({
+      candidates: [
+        {
+          id: ID,
+          orderId: '20',
+          status: 'unknown',
+          decision: 'AUTO_APPROVE',
+          reasonCode: 'WITHIN_AUTO_LIMIT',
+          policyVersion: '2026-11-24.2+2bbc3f6d69fc',
+          amountCents: 1800,
+          currency: 'USD',
+          updatedAt: UPDATED_AT,
+        },
+        {
+          id: other,
+          orderId: '22',
+          status: 'in_progress',
+          decision: null,
+          reasonCode: null,
+          policyVersion: null,
+          amountCents: 1800,
+          currency: 'USD',
+          updatedAt: UPDATED_AT,
+        },
+      ],
+      recent: 2,
+    });
+    expect(Object.isFrozen(list)).toBe(true);
+    expect(list.candidates.every((c) => Object.isFrozen(c))).toBe(true);
+    expect(fake.calls).toHaveLength(1);
+    expect(fake.calls[0]?.via).toBe('pool');
+    expect(fake.calls[0]?.sql).toBe(
+      'select id, order_id, status, decision, reason_code, policy_version, amount_cents, currency,\n' +
+        "  updated_at, updated_at < now() - $2::int * interval '1 second' as old\n" +
+        '  from gateway.action_requests\n' +
+        "  where store_id = $1 and action = 'refund' and status in ('unknown', 'in_progress')\n" +
+        '  order by updated_at, id',
+    );
+    expect(fake.calls[0]?.params).toEqual(['lumio-demo', 900]);
+    expect(fake.connects()).toBe(0);
+  });
+
+  it('nothing open -> no candidates, recent 0', async () => {
+    const fake = fakeDb([{ rows: [] }]);
+    await expect(listReconcileCandidates(fake.db, { storeId: 'lumio-demo', minAgeSeconds: 0 })).resolves.toEqual({
+      candidates: [],
+      recent: 0,
+    });
+    expect(fake.calls[0]?.params).toEqual(['lumio-demo', 0]);
+  });
+
+  it.each([-1, 1.5, Number.NaN, 2 ** 53])('refuses minAgeSeconds %s before any query', async (minAgeSeconds) => {
+    const fake = fakeDb([]);
+    await expect(listReconcileCandidates(fake.db, { storeId: 'lumio-demo', minAgeSeconds })).rejects.toThrow(
+      new Error('listReconcileCandidates: minAgeSeconds must be a non-negative integer'),
+    );
+    expect(fake.calls).toHaveLength(0);
+  });
+
+  it.each([
+    ['id', 42],
+    ['order_id', 20],
+    ['status', 'pending_approval'],
+    ['decision', 'MAYBE'],
+    ['reason_code', 7],
+    ['policy_version', 7],
+    ['amount_cents', '1800'],
+    ['amount_cents', 0],
+    ['amount_cents', 1.5],
+    ['currency', null],
+    ['updated_at', '2026-12-06T08:00:00.000Z'],
+    ['updated_at', new Date('not a date')],
+    ['old', 'true'],
+  ])('refuses column %s = %s, naming the column but not the value', async (column, value) => {
+    const fake = fakeDb([{ rows: [openDbRow({ [column]: value })] }]);
+    await expect(listReconcileCandidates(fake.db, { storeId: 'lumio-demo', minAgeSeconds: 900 })).rejects.toThrow(
+      new Error(`listReconcileCandidates: unexpected value in column ${column}`),
+    );
+  });
+
+  it('a recent row is only counted, so its other columns are not checked', async () => {
+    const fake = fakeDb([{ rows: [openDbRow({ old: false, status: 'pending_approval' })] }]);
+    await expect(listReconcileCandidates(fake.db, { storeId: 'lumio-demo', minAgeSeconds: 900 })).resolves.toEqual({
+      candidates: [],
+      recent: 1,
+    });
+  });
+});
+
+describe('recordStep with an audit actor (reconcile script)', () => {
+  it('writes the given actor instead of copying the request row\'s actor', async () => {
+    const succeeded = dbRow({
+      status: 'succeeded',
+      decision: 'AUTO_APPROVE',
+      reason_code: 'WITHIN_AUTO_LIMIT',
+      store_refund_id: '41',
+    });
+    const fake = fakeDb([{}, { rows: [succeeded] }, { rowCount: 1 }, {}]);
+    await recordStep(fake.db, {
+      id: ID,
+      expectedStatus: 'unknown',
+      change: {
+        status: 'succeeded',
+        decision: 'AUTO_APPROVE',
+        reasonCode: 'WITHIN_AUTO_LIMIT',
+        policyVersion: '2026-11-24.2+2bbc3f6d69fc',
+        storeRefundId: '41',
+      },
+      audit: {
+        eventType: 'execution',
+        outcome: 'reconciled:found',
+        detail: { step: 'reconcile', from: 'unknown', storeAmountCents: 1800 },
+        actor: RECONCILE_ACTOR,
+      },
+    });
+    expect(fake.calls.map((c) => c.sql.split(/\s/)[0])).toEqual(['BEGIN', 'update', 'insert', 'COMMIT']);
+    expect(fake.calls[1]?.params?.slice(0, 2)).toEqual([ID, 'unknown']);
+    expect(fake.calls[2]?.params).toEqual([
+      ID,
+      'execution',
+      'request_refund',
+      'reconciled:found',
+      'script:reconcile',
+      '{"step":"reconcile","from":"unknown","storeAmountCents":1800}',
+    ]);
+  });
+
+  it('the actor of a reconcile change is fixed', () => {
+    expect(RECONCILE_ACTOR).toBe('script:reconcile');
   });
 });
 

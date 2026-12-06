@@ -3,6 +3,7 @@
 // so the server can pass its own pool. No transaction is ever open while the store is called:
 // each function below is one short statement or one short transaction.
 import type { Pool, PoolClient } from 'pg';
+import type { ReconcileCandidate } from '../actions/reconcileRefund.js';
 import type { Decision, RequestStatus, RowChange, StoredRefundRequest } from '../actions/refundAnswer.js';
 
 /** The tool name written into gateway.audit_log.tool. */
@@ -208,6 +209,7 @@ export type StepAudit = Readonly<{
   eventType: 'decision' | 'execution';
   outcome: string | null; // execution: "created", "rejected:<CODE>" or "unknown"
   detail: Readonly<Record<string, unknown>>;
+  actor?: string; // a script; left out, the request row's actor is copied
 }>;
 
 export type RefundStep = Readonly<{
@@ -239,7 +241,8 @@ export async function recordStep(db: RequestsDb, step: RefundStep): Promise<Stor
       );
     }
     const row = rowFromDb(singleRow(updated.rows, 'recordStep'));
-    await insertAudit(client, step.id, step.audit.eventType, step.audit.outcome, null, step.audit.detail);
+    const { audit } = step;
+    await insertAudit(client, step.id, audit.eventType, audit.outcome, audit.actor ?? null, audit.detail);
     return row;
   });
 }
@@ -336,4 +339,73 @@ export async function cancelPendingRefund(
     });
     return { outcome: 'cancelled', row };
   });
+}
+
+// ---- Reconciling requests without a clear store answer (npm run requests:reconcile) ----
+// unknown: the store did not confirm a refund. Old in_progress: the process stopped after the claim.
+// Both lock their order. The script reads the store with the read key only and changes the row with
+// recordStep (actor RECONCILE_ACTOR); the decision what to change is planReconcile (pure).
+
+/** The audit actor of a change made by the reconcile script. */
+export const RECONCILE_ACTOR = 'script:reconcile';
+
+export type ReconcileList = Readonly<{
+  candidates: ReconcileCandidate[]; // older than the safe delay, oldest first
+  recent: number; // open rows that are still too young to touch (their request may still be running)
+}>;
+
+// One statement, so the list and the count come from the same moment. Age by the database clock.
+const SELECT_OPEN = `select id, order_id, status, decision, reason_code, policy_version, amount_cents, currency,
+  updated_at, updated_at < now() - $2::int * interval '1 second' as old
+  from gateway.action_requests
+  where store_id = $1 and action = 'refund' and status in ('unknown', 'in_progress')
+  order by updated_at, id`;
+
+function candidateFromDb(record: Readonly<Record<string, unknown>>): ReconcileCandidate {
+  const WHERE = 'listReconcileCandidates';
+  const { id, order_id, status, decision, reason_code, policy_version, amount_cents, currency, updated_at } = record;
+  if (typeof id !== 'string') badColumn('id', WHERE);
+  if (typeof order_id !== 'string') badColumn('order_id', WHERE);
+  if (status !== 'unknown' && status !== 'in_progress') badColumn('status', WHERE);
+  if (decision !== null && !DECISIONS.includes(decision as Decision)) badColumn('decision', WHERE);
+  if (reason_code !== null && typeof reason_code !== 'string') badColumn('reason_code', WHERE);
+  if (policy_version !== null && typeof policy_version !== 'string') badColumn('policy_version', WHERE);
+  if (typeof amount_cents !== 'number' || !Number.isSafeInteger(amount_cents) || amount_cents <= 0) {
+    badColumn('amount_cents', WHERE);
+  }
+  if (typeof currency !== 'string') badColumn('currency', WHERE);
+  if (!(updated_at instanceof Date) || Number.isNaN(updated_at.getTime())) badColumn('updated_at', WHERE);
+  return Object.freeze({
+    id,
+    orderId: order_id,
+    status,
+    decision: decision as Decision | null,
+    reasonCode: reason_code as string | null,
+    policyVersion: policy_version as string | null,
+    amountCents: amount_cents,
+    currency,
+    updatedAt: updated_at,
+  });
+}
+
+/** This store's open refund requests that are unknown or in_progress: the old ones, and how many are recent. */
+export async function listReconcileCandidates(
+  db: RequestsDb,
+  options: Readonly<{ storeId: string; minAgeSeconds: number }>,
+): Promise<ReconcileList> {
+  if (!Number.isSafeInteger(options.minAgeSeconds) || options.minAgeSeconds < 0) {
+    throw new Error('listReconcileCandidates: minAgeSeconds must be a non-negative integer');
+  }
+  const result = await db.query(SELECT_OPEN, [options.storeId, options.minAgeSeconds]);
+  const candidates: ReconcileCandidate[] = [];
+  let recent = 0;
+  for (const record of result.rows) {
+    if (typeof record.old !== 'boolean') badColumn('old', 'listReconcileCandidates');
+    if (record.old) {
+      candidates.push(candidateFromDb(record));
+    } else {
+      recent += 1;
+    }
+  }
+  return Object.freeze({ candidates, recent });
 }
