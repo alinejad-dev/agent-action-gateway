@@ -232,7 +232,7 @@ Codes that do not come from the policy: `ORDER_NOT_FOUND` (missing or trashed or
 ## Architecture
 
 ```mermaid
-flowchart LR
+flowchart TB
     subgraph Clients
         CC[Claude Code / Desktop]
         N8N[n8n MCP Client]
@@ -252,7 +252,7 @@ flowchart LR
         RC[requests:reconcile]
     end
 
-    PG[(Postgres<br/>schema gateway<br/>role gateway_app, TLS)]
+    PG[(Postgres<br/>schema gateway<br/>role gateway_app<br/>verified TLS)]
     STORE[(WooCommerce<br/>REST API)]
 
     CC -->|stdio| ENTRY
