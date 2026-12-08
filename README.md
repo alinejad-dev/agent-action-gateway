@@ -177,31 +177,105 @@ Cancel requests:
 
 The exit code is 1 only for an `ALERT` or an error; requests left for later still exit 0. It does not run by itself: an operator runs it, and that is how the `unknown` answer's "the gateway will check the store" happens. Tested end to end with a lost store answer for both actions: after reconciliation there is exactly one refund (or one cancel and one restock), the request is `succeeded`, and a replay answers `succeeded`. The script was run by hand against a WooCommerce 11.1.2 test install for refunds and against a small stand-in store for cancels; on the live Supabase database it has only run with nothing to do.
 
+## Policy file
+
+The business rules live in [`config/policy.json`](config/policy.json), not in a prompt:
+
+```json
+{
+  "policyVersion": "2026-12-06.1",
+  "refund": {
+    "currency": "USD",
+    "autoApproveMaxCents": 2500,
+    "returnWindowDays": 30,
+    "timeZone": "UTC",
+    "refundableStatuses": ["completed"],
+    "allowPartialRefunds": true
+  },
+  "cancel": {
+    "cancellableStatuses": ["pending", "on_hold", "processing"]
+  },
+  "store": {
+    "storeId": "lumio-demo",
+    "deliveredMetaKey": "lumio_delivered_date",
+    "apiRefund": false,
+    "apiRestock": false
+  }
+}
+```
+
+- Only `refund` and `cancel` reach the two policy functions; `store` configures the store adapter and the scripts (`apiRefund` / `apiRestock` are sent explicitly with every refund).
+- The file is checked at every start-up with a strict schema. An unknown field, a wrong type, an unknown time zone or `completed` in `cancellableStatuses` stops the server.
+- The stored policy version is the label plus the first 12 hex characters of the file's SHA-256, for example `2026-12-06.1+86a46229e277`. It is saved with every decision, so a changed number shows up in the audit log even if nobody changed the label.
+- Days are counted in `timeZone` (the store's time zone, set by hand); delivery day 0 up to day 30 is inside the window.
+
+Refund rules (`decideRefund`, a pure function; the first match decides):
+
+| # | Code | Decision | When |
+|---|---|---|---|
+| 1 | `CURRENCY_MISMATCH` | reject | The order or the request is not in the policy's currency |
+| 2 | `INVALID_AMOUNT` | reject | The amount is not a whole, positive number of cents |
+| 3 | `ALREADY_REFUNDED` | reject | The order is refunded, or its refunds already reach the total |
+| 4 | `NOT_DELIVERED` | reject | No delivery date, or a date in the future |
+| 5 | `STATUS_NOT_ALLOWED` | reject | The status is not in `refundableStatuses` |
+| 6 | `NOT_PAID` | reject | The order has no payment date |
+| 7 | `OUTSIDE_RETURN_WINDOW` | reject | More than `returnWindowDays` since delivery |
+| 8 | `AMOUNT_EXCEEDS_REMAINING` | reject | More than the total minus earlier refunds |
+| 9 | `PARTIAL_NOT_ALLOWED` | reject | A partial refund while `allowPartialRefunds` is false |
+| 10 | `ABOVE_AUTO_LIMIT` | hold for a person | Earlier refunds plus this amount are above `autoApproveMaxCents` |
+| 11 | `WITHIN_AUTO_LIMIT` | auto-approve | Everything else |
+
+Cancel rules (`decideCancel`): `ALREADY_CANCELLED`, `STATUS_NOT_ALLOWED`, `PAID_ORDER` (reject) and `UNPAID_ORDER` (auto-approve); see [The cancel_order tool](#the-cancel_order-tool).
+
+Codes that do not come from the policy: `ORDER_NOT_FOUND` (missing or trashed order), `STORE_UNAVAILABLE` (the order could not be read), the store's refusal of a refund or cancel (`AUTH`, `ORDER_NOT_FOUND`, `STORE_REFUSED`, `INVALID_REQUEST`, `WRITE_KEY_MISSING`), and from reconciliation `NOT_IN_STORE` and `INTERRUPTED`.
+
 ## Architecture
 
 ```mermaid
 flowchart LR
     subgraph Clients
         CC[Claude Code / Desktop]
-        N8N[n8n MCP Client<br/>in Docker]
+        N8N[n8n MCP Client]
     end
 
     subgraph Gateway[Agent Action Gateway]
-        STDIO[stdio entry<br/>index.ts]
-        HTTP[HTTP entry<br/>http.ts]
-        GUARDS[Host + Origin guards<br/>Bearer token check]
-        SERVER[MCP server<br/>tools + zod schemas]
-        WOO[WooCommerce client<br/>OAuth 1.0a signing]
+        ENTRY[stdio or HTTP entry<br/>HTTP: guards + bearer token]
+        TOOLS[MCP tools<br/>strict input schemas]
+        FLOWS[Action flows<br/>refund + cancel]
+        POLICY[Policy<br/>pure functions + policy.json]
+        DBL[Database layer<br/>claim, steps, audit]
+        ADAPTER[Store layer<br/>adapter + one request function]
     end
 
+    subgraph Operator[Operator scripts]
+        CP[requests:cancel-pending]
+        RC[requests:reconcile]
+    end
+
+    PG[(Postgres<br/>schema gateway<br/>role gateway_app, TLS)]
     STORE[(WooCommerce<br/>REST API)]
 
-    CC -->|stdio| STDIO --> SERVER
-    N8N -->|Streamable HTTP<br/>Bearer token| HTTP --> GUARDS --> SERVER
-    SERVER --> WOO -->|signed requests| STORE
+    CC -->|stdio| ENTRY
+    N8N -->|Streamable HTTP| ENTRY
+    ENTRY --> TOOLS
+    TOOLS -->|request_refund, cancel_order| FLOWS
+    TOOLS -->|get_order, search_orders| ADAPTER
+    FLOWS --> POLICY
+    FLOWS --> DBL
+    FLOWS --> ADAPTER
+    CP --> DBL
+    RC --> DBL
+    RC -->|read key only| ADAPTER
+    DBL --> PG
+    ADAPTER -->|read-only key: every read| STORE
+    ADAPTER -->|Read/Write key: refund, cancel| STORE
 ```
 
-Both entry points build the same server from one factory (`server.ts`). Over HTTP the server is **stateless**: a fresh instance per request. For `request_refund`, the path through Postgres and the policy is described in [How one request runs](#how-one-request-runs); an updated diagram will follow.
+- **One server, two entry points.** Both build the same server from one factory (`server.ts`). Over HTTP the server is **stateless**: a fresh instance per request. Everything with a connection or a secret (policy, adapter, database pool) is built once per process in `runtime.ts`; the action tools are registered only when the write key and the database are configured.
+- **Action flows** (`src/actions/`) run the fixed order of steps described in [How one request runs](#how-one-request-runs): claim, live re-read, policy, decision committed, store call, result committed. They hold no rules of their own.
+- **Database layer** (`src/db/`) is the only code that writes request rows; every row change is saved together with its audit entry in one transaction, and no transaction is open while the store is called.
+- **Store layer:** `src/store/adapter.ts` is the platform-neutral adapter interface and `src/woo/` the WooCommerce version. The flows use the adapter: `getOrder` returns a small snapshot without customer data (status, paid, currency, total and refunded cents, delivery date); `createRefund` and `cancelOrder` end as done, refused or `unknown`, and "refused" is only used for store answers measured to change nothing; `findRefund` looks up a refund by the gateway's request id. Every store request goes through one function (`src/woo/request.ts`): only GET, POST and PUT, a path allowlist, no redirects, a 10 s timeout, and the store's error text is never passed on.
+- **Operator scripts** run as the same restricted database role. `requests:reconcile` builds the adapter without the write key.
 
 ## Security model
 
@@ -323,6 +397,8 @@ Run `npm run build` again after every code change and restart Claude Code. Claud
 | `npm run woo-write-key:status` | Read-only: is the write key in `.env`, and does it look right? |
 | `npm run woo-write-key:set` | Ask for the write key and secret with a hidden prompt and write them to `.env` |
 | `npm run woo:selftest` | Check on the live store that the read key is read-only and the write key can write; changes nothing |
+| `npx tsx src/scripts/check-db.ts` | Read-only: connect as the app role and print the database, user and server version |
+| `npx tsx src/scripts/check-adapter.ts [order ids]` | Read-only: the order snapshots the policy would see (default orders 20-26), and a check that an unused request id is `absent`. Built without the write key |
 
 ## Tests
 
@@ -331,6 +407,9 @@ Unit tests (Vitest) cover the security-critical logic, and run on every push via
 - **Refund policy:** every reject code and both approve paths, the day boundaries of the return window in the store's time zone, and a test for every pair of rules to prove their order
 - **Refund flow:** the order of every step on one shared timeline of database and store calls (the store is only called after the decision is committed), replays, failures at each step
 - **Refund input and answers:** the strict schema, the request hash, and that every answer is built only from the stored row
+- **Cancel policy, flow and answers:** every rule and its order, paid orders refused, the store cancel only after the decision is committed, and that `completed` can never be made cancellable
+- **Reconciliation:** the refund and cancel planners for every store answer and both open statuses; impossible rows stop with an error instead of being guessed
+- **Database layer (unit):** the exact SQL and parameters of every statement, and that every column read back is validated
 - **Bearer auth:** correct token, missing header, wrong token of the same length, prefix of the real token, extra characters, wrong scheme, empty token
 - **Output envelope:** success and failure shapes; store and internal errors never leak details to the model
 - **OAuth 1.0a signing:** signature matches a hand-written RFC 5849 base string; the secret never appears in the URL; fresh nonce per call; any changed parameter changes the signature
@@ -340,7 +419,13 @@ Unit tests (Vitest) cover the security-critical logic, and run on every push via
 - **Hidden prompt:** paste, typing, Enter, cancel and Backspace handling; terminal paste markers and control characters are removed
 - **Key permission probe:** how the store's answers are judged for a read-only key and for a write key, using answers recorded from a real WooCommerce store
 
-Integration tests run the database layer and the refund flow (including the 10-way race and a lost store answer finished by reconciliation) against a real local Postgres as the restricted app role. They are opt-in and refuse to run against anything but a local database, because the audit log is append-only. The two self-tests (`npm run db:selftest`, `npm run woo:selftest`) need a real database and a real store, so they are run manually and not in CI yet.
+Integration tests run the database layer and both flows (including the 10-way races, a cancel racing a refund, and lost store answers finished by reconciliation) against a real local Postgres as the restricted app role, with an in-memory store. They are opt-in and refuse to run against anything but a local database (`localhost`, `127.0.0.1`, `::1`), because the audit log is append-only. To run them: a local Postgres with TLS, the `DB_*` settings in `.env`, `npm run migrate:apply` and `npm run app-password:rotate`, then
+
+```bash
+GATEWAY_DB_TEST=1 npx vitest run
+```
+
+Each run uses a random store id, so they can run again on the same database. At this version: 1010 unit tests in 29 files, and 105 integration tests in 4 files (skipped by `npm test`). The integration tests and the two self-tests (`npm run db:selftest`, `npm run woo:selftest`) need a real database or a real store, so they are run manually and not in CI yet.
 
 ## Project structure
 
