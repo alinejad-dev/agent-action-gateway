@@ -2,10 +2,12 @@
 
 Status: schema `001_init.sql` applied on Nov 11, 2026. Since Nov 13, 2026 the server connects
 as the restricted role `gateway_app`, and `npm run db:selftest` passes on the live database (26 checks).
+Updated Dec 8, 2026: both action tools (`request_refund`, `cancel_order`) and the two operator scripts
+(`requests:cancel-pending`, `requests:reconcile`) use this schema unchanged; no migration was needed after `001`.
 
 The gateway stores two things in Postgres (Supabase, Frankfurt):
 
-- `gateway.action_requests`: one row per action request. Holds the state and acts as the lock.
+- `gateway.action_requests`: one row per action request (a refund or a cancel). Holds the state and acts as the lock.
 - `gateway.audit_log`: append-only record of every decision and every execution.
 
 Read-only tools (`get_order`, `search_orders`) do not touch the database.
@@ -28,17 +30,21 @@ If the database is down, actions fail closed and reads keep working.
 
 ## Request flow
 
-1. Validate input (zod).
-2. Claim: insert into `action_requests` with status `in_progress`. A unique violation means a duplicate or an already open request -> replay or reject.
-3. Re-fetch the order live from the store.
-4. Evaluate the policy -> write a `decision` row to `audit_log`.
-5. Execute the store API call (no DB transaction stays open during HTTP).
-6. Update the status -> write an `execution` row to `audit_log`.
+The same steps for a refund (`src/actions/refundFlow.ts`) and a cancel (`src/actions/cancelFlow.ts`):
+
+1. Validate input (zod, strict: no free text).
+2. Claim: insert into `action_requests` with status `in_progress` (autocommit). A unique violation means a duplicate or an already open request -> replay or refuse.
+3. Re-fetch the order live from the store (read-only key, no transaction).
+4. Evaluate the policy -> update the row with the decision and write a `decision` row to `audit_log`, in one transaction. A failed read is saved the same way (`ORDER_NOT_FOUND` or `STORE_UNAVAILABLE`).
+5. Only for `AUTO_APPROVE`, and only after step 4 is committed: the store call (no DB transaction stays open during HTTP).
+6. Update the status from the store's answer -> write an `execution` row to `audit_log`, in one transaction.
+7. Build the answer from the stored row only.
 
 Rules for the application code that follow from the schema:
 
-- Unique violation (`23505`) on claim: constraint `action_requests_idempotency_key` -> replay the stored result if `request_hash` matches, otherwise "key reused with different parameters". Constraint `action_requests_one_open_per_order` -> reject, a request for this order is already open.
-- An `UPDATE` on `action_requests` that changes 0 rows is an error: the row is finished (hidden by RLS) or missing.
+- Unique violation (`23505`) on claim: the row stored under `(store_id, idempotency_key)` decides, not which constraint Postgres reported. Same `request_hash` -> replay the stored result (a `replay` audit row). Other hash -> `IDEMPOTENCY_KEY_REUSED` (also when the key was used for the other action). No row under the key -> another request for this order is open -> `REFUND_PENDING` / `CANCEL_PENDING`. These three refusals before a row exists are not audited (the audit row needs a request row).
+- Every step is `UPDATE ... WHERE id = $1 AND status = <expected>`. An update that changes 0 rows is an error: the row is finished (hidden by RLS), changed in between, or missing. The cancel steps also require `action = 'cancel'` and the store id, so they can never change a refund row.
+- If saving fails after the store has answered, the row stays `in_progress` and the order locked; nothing is retried (one `CRITICAL` stderr line with the request id).
 - Audit rows need a request row (foreign key), so input that fails validation before the claim is not audited.
 
 ## Tables
@@ -50,24 +56,30 @@ Rules for the application code that follow from the schema:
 | `id uuid` | Our id; also stored in the store refund's `meta_data` for reconciliation |
 | `store_id`, `action`, `order_id text` | `order_id` is text so Shopify GIDs fit |
 | `idempotency_key`, `request_hash` | Same key with different parameters -> error |
-| `amount_cents integer`, `currency` | `CHECK (amount_cents > 0)`; a refund must have both |
+| `amount_cents integer`, `currency` | `CHECK (amount_cents > 0)`; a refund must have both (`refund_has_amount`). A cancel row has neither |
 | `status` | `in_progress`, `rejected`, `pending_approval`, `succeeded`, `failed`, `unknown`, `cancelled` |
-| `decision`, `reason_code`, `policy_version`, `store_refund_id`, `actor` | Policy and execution result |
+| `decision`, `reason_code`, `policy_version`, `store_refund_id`, `actor` | Policy and execution result. `store_refund_id` is always null for a cancel. `actor` is set at claim time only: `stdio` / `http` |
 | `created_at`, `updated_at timestamptz` | Database clock, not app clock |
 
-Open statuses (`in_progress`, `pending_approval`, `unknown`) hold the per-order lock.
-`unknown` means a timeout or crash during execution; it stays locked until a human checks the store.
+Open statuses (`in_progress`, `pending_approval`, `unknown`) hold the per-order lock. The lock covers both
+actions: an open refund blocks a cancel of the same order, and the reverse.
+`unknown` means the store did not confirm the action; it is never retried, and it stays locked until
+`npm run requests:reconcile` settles it from what the store shows (at least 15 minutes later).
 
 Allowed status changes (everything else is rejected by the trigger):
 
 | From | To |
 |---|---|
-| `in_progress` | `rejected`, `pending_approval`, `succeeded`, `failed`, `unknown` |
-| `pending_approval` | `cancelled` (approve/deny transitions come with Phase 3) |
-| `unknown` | `succeeded`, `failed` |
+| `in_progress` | `rejected`, `pending_approval`, `succeeded`, `failed`, `unknown` (the flows; `succeeded` / `failed` also by `requests:reconcile`) |
+| `pending_approval` | `cancelled` (`requests:cancel-pending`; approve/deny transitions come with Phase 3) |
+| `unknown` | `succeeded`, `failed` (`requests:reconcile`) |
 
 Status and decision must agree: `rejected` needs `REJECT`, `pending_approval` needs `NEEDS_APPROVAL`,
-`succeeded`/`unknown` need `AUTO_APPROVE` or `NEEDS_APPROVAL`.
+`succeeded`/`unknown` need `AUTO_APPROVE` or `NEEDS_APPROVAL` (so a request stopped before its decision can
+only end as `failed`, reason `INTERRUPTED`). A cancel never uses `NEEDS_APPROVAL` yet.
+
+All of these were measured as `gateway_app` before the code was written (the cancel rows and the
+reconcile transitions included); they are covered by the integration tests.
 
 ### `gateway.audit_log` (append-only)
 
@@ -75,9 +87,17 @@ Status and decision must agree: `rejected` needs `REJECT`, `pending_approval` ne
 |---|---|
 | `id bigint identity`, `occurred_at timestamptz` | |
 | `request_id uuid` | FK to `action_requests` |
-| `event_type` | `decision`, `execution`, `replay` |
-| `tool`, `store_id`, `order_id`, `amount_cents`, `decision`, `reason_code`, `policy_version`, `outcome`, `store_refund_id`, `actor` | Copied, so each row stands on its own |
-| `detail jsonb` | What the policy saw (status, totals, `deliveredAt`, days). No customer PII |
+| `event_type` | `decision`, `execution`, `replay` (see the table below) |
+| `tool`, `store_id`, `order_id`, `amount_cents`, `decision`, `reason_code`, `policy_version`, `outcome`, `store_refund_id`, `actor` | Copied from the request row inside the same transaction (`INSERT ... SELECT`), so each row stands on its own. `tool` is `request_refund` or `cancel_order` |
+| `detail jsonb` | For a decision: the order snapshot the policy saw (status, paid, currency, total and refunded cents, `deliveredOn`), plus `today` for a refund. No customer PII |
+
+| Event | `outcome` | `actor` | Written by |
+|---|---|---|---|
+| `decision` | null | `stdio` / `http` | The flow: the policy's decision, or a failed read (`detail.step = "read"`) |
+| `decision` | `cancelled` | `script:cancel-pending` | `requests:cancel-pending` (`detail.step = "cancel-pending"`) |
+| `execution` | `created` / `cancelled` / `rejected:<CODE>` / `unknown` | `stdio` / `http` | The flow, after the store call |
+| `execution` | `reconciled:found` / `reconciled:absent` / `reconciled:interrupted` | `script:reconcile` | `requests:reconcile` (`detail`: `step`, `from`; `storeAmountCents` for a found refund, `storeStatus` for a cancel) |
+| `replay` | the stored status | `stdio` / `http` | A call with the same key and the same values |
 
 Append-only in three layers: `gateway_app` gets only `INSERT, SELECT`; RLS has no update/delete policy; a trigger rejects `UPDATE`/`DELETE`, plus a statement-level trigger for `TRUNCATE` (row triggers do not fire on TRUNCATE).
 
@@ -98,7 +118,9 @@ Through Supabase's shared pooler the user names are `<role>.<project-ref>`.
 | `npm run migrate:apply` | Applies pending migrations in one transaction (advisory lock, checksums) |
 | `npm run app-password:status` | Read-only: state of `gateway_app` and whether `.env` is ready |
 | `npm run app-password:rotate` | New password for `gateway_app`. The role change and the `.env` update happen in one transaction: if `.env` cannot be written, the database change is rolled back. Then it logs in with the new password to prove it works |
-| `npm run db:selftest` | Runs as `gateway_app`: happy path plus everything that must be rejected (duplicate key, second open request, audit update/delete/truncate, DDL, privilege escalation). One transaction, always rolled back |
+| `npm run db:selftest` | Runs as `gateway_app`: happy path plus everything that must be rejected (duplicate key, second open request, audit update/delete/truncate, DDL, privilege escalation). One transaction, always rolled back. It does not yet cover `pending_approval -> cancelled`, the reconcile transitions or cancel rows (the integration tests do) |
+| `npm run requests:cancel-pending` | Runs as `gateway_app`: lists this store's refund requests in `pending_approval`, asks for `yes`, and sets each to `cancelled` with its audit row in one transaction. Sends nothing to the store |
+| `npm run requests:reconcile` | Runs as `gateway_app`: lists this store's `unknown` and `in_progress` refund and cancel requests unchanged for 15 minutes (`updated_at`, database clock), checks each in the store with the read-only key, asks for `yes`, and finishes each with its audit row in one transaction. Ambiguous cases are left open and named for a person |
 
 Applied migration files are never edited (the runner compares checksums). A fix is a new file `002_*.sql`.
 After a rotation, restart the running server. Run the self-test after every migration.
@@ -115,10 +137,17 @@ After a rotation, restart the running server. Run the self-test after every migr
 ## Known limits
 
 - The table owner (`postgres`) can disable triggers and change rows. The audit log is protected against the app and against mistakes, not against the database admin. No hash chain.
-- `actor` is self-reported by the client (single bearer token), not a verified identity.
+- `actor` is the transport (`stdio` / `http`) or a script name, not a verified identity (single bearer token).
 - A role can always change its own password in Postgres. A compromised app could lock itself out (not gain privileges); `npm run app-password:rotate` fixes it.
 - Both passwords are on the developer's disk in gitignored files (`.env`, `.env.admin`). There is no secret manager yet.
 - The app verifies the pooler's certificate (verify-full). The hop from the pooler to Postgres is inside Supabase and not under our control.
 - Shared pooler: after rotating the `gateway_app` password, connections may fail briefly until the pooler refreshes its cached credentials. The rotate script retries the login check a few times for this reason.
 - CI has no database, so the self-test is run manually. The SQL avoids Supabase-only features so it can later run in CI against a Postgres container.
 - Migrations are forward-only; there are no down migrations.
+- `gateway_app` has a connection limit of 10, and each server process uses a pool of at most 5: two processes (stdio and HTTP) at once use all of it.
+- A held request (`pending_approval`) locks its order until Phase 3; until then only `npm run requests:cancel-pending` releases it, as an operator action, not an approval.
+- An `unknown` or interrupted request stays open and locks its order until an operator runs `npm run requests:reconcile`. Requests it cannot settle (two store refunds with one request id, an order that is gone, other `ALERT` cases) stay open; there is no operator tool for them yet, only SQL as the admin.
+- A `failed` request can only be tried again with a new idempotency key. A key that got `REFUND_PENDING` / `CANCEL_PENDING` saved nothing, so the same key can later run as a new request.
+- A reused key and a request refused because its order is locked leave no audit row (the audit row needs a request row; a reused key leaves one stderr line). A dedicated event type is planned with migration `002`.
+- An agent that keeps sending new keys can get further automatic refunds on the same order only while the order's total refunds stay within the auto-approve limit, because the limit counts every earlier refund.
+- The policy's `timeZone` must be kept equal to the store's time zone by hand; the decision audit stores `today` and `deliveredOn`, not a day count.
