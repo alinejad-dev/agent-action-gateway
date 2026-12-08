@@ -10,11 +10,17 @@ import type { Pool } from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { rowAfterCancelDecision, rowAfterCancelExecution } from '../src/actions/cancelAnswer.js';
 import { cancelRequestHash } from '../src/actions/cancelInput.js';
+import {
+  planCancelReconcile,
+  type CancelReconcileCandidate,
+  type CancelStoreView,
+} from '../src/actions/reconcileCancel.js';
 import { rowAfterReadError } from '../src/actions/refundAnswer.js';
 import { refundRequestHash } from '../src/actions/refundInput.js';
 import {
   CANCEL_TOOL,
   claimCancel,
+  listCancelReconcileCandidates,
   recordCancelReplay,
   recordCancelStep,
   type CancelClaim,
@@ -24,6 +30,7 @@ import {
   claimRefund,
   listPendingRefunds,
   listReconcileCandidates,
+  RECONCILE_ACTOR,
   recordStep,
   type RefundClaim,
   type StepAudit,
@@ -440,7 +447,7 @@ describe.skipIf(!ENABLED)('cancel requests on a real Postgres (GATEWAY_DB_TEST=1
     expect([cancel.outcome, refund.outcome].sort()).toEqual(['claimed', 'pending']);
   });
 
-  it('the refund operator scripts do not see cancel rows yet (cancel reconciliation is commit 4)', async () => {
+  it('the refund listings never see cancel rows, and the cancel listing never sees refund rows', async () => {
     const row = await claimNew('2026');
     await decide(row.id, AUTO);
     await recordCancelStep(pool, {
@@ -450,9 +457,200 @@ describe.skipIf(!ENABLED)('cancel requests on a real Postgres (GATEWAY_DB_TEST=1
       change: rowAfterCancelExecution(AUTO, { outcome: 'unknown' }),
       audit: { eventType: 'execution', outcome: 'unknown', detail: {} },
     });
+    const refund = await claimRefund(pool, refundClaimFor('2027'));
+    if (refund.outcome !== 'claimed') throw new Error('expected claimed');
     const listed = await listReconcileCandidates(pool, { storeId, minAgeSeconds: 0 });
     expect(listed.candidates.map((c) => c.id)).not.toContain(row.id);
+    expect(listed.candidates.map((c) => c.id)).toContain(refund.row.id);
     expect((await listPendingRefunds(pool, storeId)).map((p) => p.id)).not.toContain(row.id);
+    const cancels = await listCancelReconcileCandidates(pool, { storeId, minAgeSeconds: 0 });
+    expect(cancels.candidates.map((c) => c.id)).toContain(row.id);
+    expect(cancels.candidates.map((c) => c.id)).not.toContain(refund.row.id);
+  });
+
+  async function claimInStore(store: string, orderId: string) {
+    const claim = claimFor(orderId, undefined, store);
+    const result = await claimCancel(pool, claim);
+    if (result.outcome !== 'claimed') {
+      throw new Error(`expected claimed, got ${result.outcome}`);
+    }
+    return { row: result.row, key: claim.idempotencyKey };
+  }
+
+  async function decideIn(store: string, id: string) {
+    return recordCancelStep(pool, {
+      id,
+      storeId: store,
+      expectedStatus: 'in_progress',
+      change: rowAfterCancelDecision(AUTO),
+      audit: DECISION_AUDIT,
+    });
+  }
+
+  async function loseAnswerIn(store: string, id: string) {
+    return recordCancelStep(pool, {
+      id,
+      storeId: store,
+      expectedStatus: 'in_progress',
+      change: rowAfterCancelExecution(AUTO, { outcome: 'unknown' }),
+      audit: { eventType: 'execution', outcome: 'unknown', detail: {} },
+    });
+  }
+
+  // What the reconcile script does for one cancel candidate once the person typed yes.
+  async function applyCancelPlan(store: string, candidate: CancelReconcileCandidate, view: CancelStoreView) {
+    const plan = planCancelReconcile(candidate, view, ['pending', 'on_hold', 'processing']);
+    if (plan.kind !== 'apply') throw new Error(`expected apply, got ${plan.kind}`);
+    return recordCancelStep(pool, {
+      id: candidate.id,
+      storeId: store,
+      expectedStatus: candidate.status,
+      change: plan.change,
+      audit: { eventType: 'execution', outcome: plan.outcome, detail: plan.detail, actor: RECONCILE_ACTOR },
+    });
+  }
+
+  it("reconcile: lists only this store's unknown and in_progress cancels; age decides listed or recent", async () => {
+    const store = `${storeId}-rec`;
+    const lost = await claimInStore(store, '3001');
+    await decideIn(store, lost.row.id);
+    await loseAnswerIn(store, lost.row.id);
+    const decided = await claimInStore(store, '3002');
+    await decideIn(store, decided.row.id); // in_progress with AUTO_APPROVE (stopped before the store answer)
+    const claimed = await claimInStore(store, '3003'); // in_progress without a decision
+    const rejected = await claimInStore(store, '3004');
+    await recordCancelStep(pool, {
+      id: rejected.row.id,
+      storeId: store,
+      expectedStatus: 'in_progress',
+      change: rowAfterCancelDecision(PAID),
+      audit: DECISION_AUDIT,
+    });
+    await claimInStore(`${store}-other`, '3005');
+
+    expect(await listCancelReconcileCandidates(pool, { storeId: store, minAgeSeconds: 900 })).toEqual({
+      candidates: [],
+      recent: 3,
+    });
+    const { candidates, recent } = await listCancelReconcileCandidates(pool, { storeId: store, minAgeSeconds: 0 });
+    expect(recent).toBe(0);
+    expect(candidates.map((c) => [c.id, c.orderId, c.status, c.decision, c.reasonCode, c.policyVersion])).toEqual([
+      [lost.row.id, '3001', 'unknown', 'AUTO_APPROVE', 'UNPAID_ORDER', VERSION],
+      [decided.row.id, '3002', 'in_progress', 'AUTO_APPROVE', 'UNPAID_ORDER', VERSION],
+      [claimed.row.id, '3003', 'in_progress', null, null, null],
+    ]);
+    expect(candidates.every((c) => c.updatedAt instanceof Date)).toBe(true);
+  });
+
+  it('reconcile: unknown + order cancelled -> succeeded + audit entry; order free; replay succeeded', async () => {
+    const store = `${storeId}-found`;
+    const lost = await claimInStore(store, '3101');
+    await decideIn(store, lost.row.id);
+    await loseAnswerIn(store, lost.row.id);
+    const [candidate] = (await listCancelReconcileCandidates(pool, { storeId: store, minAgeSeconds: 0 })).candidates;
+    if (candidate === undefined) throw new Error('expected a candidate');
+    const done = await applyCancelPlan(store, candidate, { outcome: 'order', status: 'cancelled' });
+    expect(done).toEqual({
+      id: lost.row.id,
+      status: 'succeeded',
+      decision: 'AUTO_APPROVE',
+      reasonCode: 'UNPAID_ORDER',
+    });
+    const audit = await auditRows(lost.row.id);
+    expect(audit).toHaveLength(3);
+    expect(audit[2]).toEqual({
+      event_type: 'execution',
+      tool: 'cancel_order',
+      store_id: store,
+      order_id: '3101',
+      amount_cents: null,
+      decision: 'AUTO_APPROVE',
+      reason_code: 'UNPAID_ORDER',
+      policy_version: VERSION,
+      outcome: 'reconciled:found',
+      store_refund_id: null,
+      actor: 'script:reconcile',
+      detail: { step: 'reconcile', from: 'unknown', storeStatus: 'cancelled' },
+    });
+    const stored = await pool.query('select policy_version, actor from gateway.action_requests where id = $1', [
+      lost.row.id,
+    ]);
+    expect(stored.rows).toEqual([{ policy_version: VERSION, actor: 'stdio' }]); // the claim's actor stays
+    const again = await claimCancel(pool, {
+      storeId: store,
+      orderId: '3101',
+      idempotencyKey: lost.key,
+      requestHash: cancelRequestHash(store, { orderId: '3101' }),
+      actor: 'stdio',
+    });
+    expect(again).toEqual({ outcome: 'replay', row: done });
+    expect((await claimInStore(store, '3101')).row.status).toBe('in_progress'); // the order is free again
+    expect((await listCancelReconcileCandidates(pool, { storeId: store, minAgeSeconds: 0 })).candidates).toHaveLength(
+      1,
+    );
+  });
+
+  it('reconcile: not cancelled -> failed NOT_IN_STORE (decision kept) or INTERRUPTED (none); free', async () => {
+    const store = `${storeId}-absent`;
+    const decided = await claimInStore(store, '3201');
+    await decideIn(store, decided.row.id);
+    const claimed = await claimInStore(store, '3202');
+    const { candidates } = await listCancelReconcileCandidates(pool, { storeId: store, minAgeSeconds: 0 });
+    expect(candidates).toHaveLength(2);
+    const [first, second] = candidates;
+    if (first === undefined || second === undefined) throw new Error('expected two candidates');
+    expect(await applyCancelPlan(store, first, { outcome: 'order', status: 'on_hold' })).toEqual({
+      id: decided.row.id,
+      status: 'failed',
+      decision: 'AUTO_APPROVE',
+      reasonCode: 'NOT_IN_STORE',
+    });
+    expect(await applyCancelPlan(store, second, { outcome: 'order', status: 'processing' })).toEqual({
+      id: claimed.row.id,
+      status: 'failed',
+      decision: null,
+      reasonCode: 'INTERRUPTED',
+    });
+    expect((await auditRows(decided.row.id)).at(-1)).toMatchObject({
+      event_type: 'execution',
+      tool: 'cancel_order',
+      outcome: 'reconciled:absent',
+      actor: 'script:reconcile',
+      reason_code: 'NOT_IN_STORE',
+      detail: { step: 'reconcile', from: 'in_progress', storeStatus: 'on_hold' },
+    });
+    expect(await auditRows(claimed.row.id)).toEqual([
+      expect.objectContaining({
+        event_type: 'execution',
+        tool: 'cancel_order',
+        decision: null,
+        reason_code: 'INTERRUPTED',
+        policy_version: null,
+        outcome: 'reconciled:interrupted',
+        actor: 'script:reconcile',
+        detail: { step: 'reconcile', from: 'in_progress', storeStatus: 'processing' },
+      }),
+    ]);
+    expect(await listCancelReconcileCandidates(pool, { storeId: store, minAgeSeconds: 0 })).toEqual({
+      candidates: [],
+      recent: 0,
+    });
+    expect((await claimInStore(store, '3201')).row.status).toBe('in_progress');
+    expect((await claimInStore(store, '3202')).row.status).toBe('in_progress');
+  });
+
+  it('reconcile: a cancel row that changed after it was listed is not touched again', async () => {
+    const store = `${storeId}-changed`;
+    const decided = await claimInStore(store, '3301');
+    await decideIn(store, decided.row.id);
+    const [candidate] = (await listCancelReconcileCandidates(pool, { storeId: store, minAgeSeconds: 0 })).candidates;
+    if (candidate === undefined) throw new Error('expected a candidate');
+    await applyCancelPlan(store, candidate, { outcome: 'order', status: 'cancelled' });
+    await expect(applyCancelPlan(store, candidate, { outcome: 'order', status: 'pending' })).rejects.toThrow(
+      'recordCancelStep: expected to update 1 row in status in_progress, updated 0',
+    );
+    expect(await statusOf(decided.row.id)).toBe('succeeded');
+    expect(await auditRows(decided.row.id)).toHaveLength(2);
   });
 
   it('leaves no connection checked out', () => {

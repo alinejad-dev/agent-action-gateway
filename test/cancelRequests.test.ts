@@ -3,12 +3,13 @@ import {
   CANCEL_TOOL,
   cancelRowFromDb,
   claimCancel,
+  listCancelReconcileCandidates,
   recordCancelReplay,
   recordCancelStep,
   type CancelClaim,
   type CancelStep,
 } from '../src/db/cancelRequests.js';
-import type { RequestsDb } from '../src/db/refundRequests.js';
+import { RECONCILE_ACTOR, type RequestsDb } from '../src/db/refundRequests.js';
 import type { StoredCancelRequest } from '../src/actions/cancelAnswer.js';
 
 // No database here: a fake pool records every query. The SQL itself is tested against a real
@@ -390,5 +391,147 @@ describe('recordCancelReplay', () => {
     await expect(recordCancelReplay(fake.db, STORED, 'stdio')).rejects.toThrow(
       'insertAudit: expected to insert 1 row, inserted 0',
     );
+  });
+});
+
+const UPDATED_AT = new Date('2026-12-07T08:00:00.000Z');
+
+function openDbRow(extra: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    id: ID,
+    order_id: '27',
+    status: 'unknown',
+    decision: 'AUTO_APPROVE',
+    reason_code: 'UNPAID_ORDER',
+    policy_version: VERSION,
+    updated_at: UPDATED_AT,
+    old: true,
+    ...extra,
+  };
+}
+
+describe('listCancelReconcileCandidates', () => {
+  it('reads open unknown/in_progress cancels in one statement: old rows listed, recent ones counted', async () => {
+    const other = '9a1f6c3d-2b7e-4d58-8c0a-6e3f1b2d4c75';
+    const interrupted = openDbRow({
+      id: other,
+      order_id: '28',
+      status: 'in_progress',
+      decision: null,
+      reason_code: null,
+    });
+    const fake = fakeDb([{ rows: [openDbRow(), interrupted, openDbRow({ old: false }), openDbRow({ old: false })] }]);
+    const list = await listCancelReconcileCandidates(fake.db, { storeId: 'lumio-demo', minAgeSeconds: 900 });
+    expect(list).toEqual({
+      candidates: [
+        {
+          id: ID,
+          orderId: '27',
+          status: 'unknown',
+          decision: 'AUTO_APPROVE',
+          reasonCode: 'UNPAID_ORDER',
+          policyVersion: VERSION,
+          updatedAt: UPDATED_AT,
+        },
+        {
+          id: other,
+          orderId: '28',
+          status: 'in_progress',
+          decision: null,
+          reasonCode: null,
+          policyVersion: VERSION,
+          updatedAt: UPDATED_AT,
+        },
+      ],
+      recent: 2,
+    });
+    expect(Object.isFrozen(list)).toBe(true);
+    expect(list.candidates.every((c) => Object.isFrozen(c))).toBe(true);
+    expect(fake.calls).toHaveLength(1);
+    expect(fake.calls[0]?.via).toBe('pool');
+    expect(fake.calls[0]?.sql).toBe(
+      'select id, order_id, status, decision, reason_code, policy_version,\n' +
+        "  updated_at, updated_at < now() - $2::int * interval '1 second' as old\n" +
+        '  from gateway.action_requests\n' +
+        "  where store_id = $1 and action = 'cancel' and status in ('unknown', 'in_progress')\n" +
+        '  order by updated_at, id',
+    );
+    expect(fake.calls[0]?.params).toEqual(['lumio-demo', 900]);
+    expect(fake.connects()).toBe(0);
+  });
+
+  it('nothing open -> no candidates, recent 0', async () => {
+    const fake = fakeDb([{ rows: [] }]);
+    await expect(
+      listCancelReconcileCandidates(fake.db, { storeId: 'lumio-demo', minAgeSeconds: 0 }),
+    ).resolves.toEqual({ candidates: [], recent: 0 });
+    expect(fake.calls[0]?.params).toEqual(['lumio-demo', 0]);
+  });
+
+  it.each([-1, 1.5, Number.NaN, 2 ** 53])('refuses minAgeSeconds %s before any query', async (minAgeSeconds) => {
+    const fake = fakeDb([]);
+    await expect(listCancelReconcileCandidates(fake.db, { storeId: 'lumio-demo', minAgeSeconds })).rejects.toThrow(
+      new Error('listCancelReconcileCandidates: minAgeSeconds must be a non-negative integer'),
+    );
+    expect(fake.calls).toHaveLength(0);
+  });
+
+  it.each([
+    ['id', 42],
+    ['order_id', 27],
+    ['status', 'pending_approval'],
+    ['decision', 'MAYBE'],
+    ['reason_code', 7],
+    ['policy_version', 7],
+    ['updated_at', '2026-12-07T08:00:00.000Z'],
+    ['updated_at', new Date('not a date')],
+    ['old', 'true'],
+  ])('refuses column %s = %s, naming the column but not the value', async (column, value) => {
+    const fake = fakeDb([{ rows: [openDbRow({ [column]: value })] }]);
+    await expect(
+      listCancelReconcileCandidates(fake.db, { storeId: 'lumio-demo', minAgeSeconds: 900 }),
+    ).rejects.toThrow(new Error(`listCancelReconcileCandidates: unexpected value in column ${column}`));
+  });
+
+  it('a recent row is only counted, so its other columns are not checked', async () => {
+    const fake = fakeDb([{ rows: [openDbRow({ old: false, status: 'pending_approval' })] }]);
+    await expect(
+      listCancelReconcileCandidates(fake.db, { storeId: 'lumio-demo', minAgeSeconds: 900 }),
+    ).resolves.toEqual({ candidates: [], recent: 1 });
+  });
+});
+
+describe('recordCancelStep with the reconcile actor', () => {
+  it('writes script:reconcile into the audit entry instead of the request row\'s actor', async () => {
+    const succeeded = dbRow({ status: 'succeeded', decision: 'AUTO_APPROVE', reason_code: 'UNPAID_ORDER' });
+    const fake = fakeDb([{}, { rows: [succeeded] }, { rowCount: 1 }, {}]);
+    await recordCancelStep(fake.db, {
+      id: ID,
+      storeId: 'lumio-demo',
+      expectedStatus: 'unknown',
+      change: {
+        status: 'succeeded',
+        decision: 'AUTO_APPROVE',
+        reasonCode: 'UNPAID_ORDER',
+        policyVersion: VERSION,
+        storeRefundId: null,
+      },
+      audit: {
+        eventType: 'execution',
+        outcome: 'reconciled:found',
+        detail: { step: 'reconcile', from: 'unknown', storeStatus: 'cancelled' },
+        actor: RECONCILE_ACTOR,
+      },
+    });
+    expect(fake.calls.map((c) => c.sql.split(/\s/)[0])).toEqual(['BEGIN', 'update', 'insert', 'COMMIT']);
+    expect(fake.calls[1]?.params?.slice(0, 3)).toEqual([ID, 'lumio-demo', 'unknown']);
+    expect(fake.calls[2]?.params).toEqual([
+      ID,
+      'execution',
+      'cancel_order',
+      'reconciled:found',
+      'script:reconcile',
+      '{"step":"reconcile","from":"unknown","storeStatus":"cancelled"}',
+    ]);
   });
 });
