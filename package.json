@@ -1,6 +1,6 @@
 {
   "name": "agent-action-gateway",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "MCP server that lets AI agents take real business actions safely",
   "private": true,
   "type": "module",

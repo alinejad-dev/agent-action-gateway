@@ -13,7 +13,7 @@ import { registerSearchOrdersTool } from './tools/searchOrders.js';
  * null: that tool is not offered at all (no write key or no database).
  */
 export function createServer(refund: RefundToolDeps | null, cancel: CancelToolDeps | null): McpServer {
-  const server = new McpServer({ name: 'agent-action-gateway', version: '0.1.0' });
+  const server = new McpServer({ name: 'agent-action-gateway', version: '0.2.0' });
 
   server.registerTool(
     'ping',
