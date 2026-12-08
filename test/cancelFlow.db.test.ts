@@ -11,10 +11,12 @@ import type { Pool } from 'pg';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { CancelAnswer } from '../src/actions/cancelAnswer.js';
 import { runCancel, type CancelFlowDeps } from '../src/actions/cancelFlow.js';
+import { planCancelReconcile, readCancelStoreView } from '../src/actions/reconcileCancel.js';
 import type { RefundAnswer } from '../src/actions/refundAnswer.js';
 import { runRefund } from '../src/actions/refundFlow.js';
 import { createPool, resolveDbSettings } from '../src/db/dbSettings.js';
-import type { RequestsDb } from '../src/db/refundRequests.js';
+import { listCancelReconcileCandidates, recordCancelStep } from '../src/db/cancelRequests.js';
+import { RECONCILE_ACTOR, type RequestsDb } from '../src/db/refundRequests.js';
 import { loadPolicy } from '../src/policy/policyFile.js';
 import type { CancelResult, OrderSnapshot, RefundResult, StoreAdapter } from '../src/store/adapter.js';
 import { WooError, type WooErrorKind } from '../src/woo/errors.js';
@@ -380,6 +382,111 @@ describe.skipIf(!ENABLED)('cancel_order flow on a real Postgres (GATEWAY_DB_TEST
     expect(results.filter((result) => result === 'CANCEL_PENDING' || result === 'REFUND_PENDING')).toHaveLength(1);
     expect(await rowsFor('313')).toHaveLength(1);
     expect(store.refundCalls).toBe(0);
+  });
+
+  // What npm run requests:reconcile does for this order's cancel rows once a person typed yes, with the
+  // same parts (listing, getOrder with the store, pure plan, row change + audit). Safe delay 0 here: the
+  // rows are only seconds old. Returns one short result per row.
+  async function reconcileCancels(store: FakeStore, orderId: string): Promise<string[]> {
+    const { candidates } = await listCancelReconcileCandidates(pool, { storeId, minAgeSeconds: 0 });
+    const results: string[] = [];
+    for (const candidate of candidates.filter((c) => c.orderId === orderId)) {
+      const view = await readCancelStoreView(store, orderId);
+      const plan = planCancelReconcile(candidate, view, POLICIES.cancel.cancellableStatuses);
+      if (plan.kind !== 'apply') {
+        results.push(plan.kind);
+        continue;
+      }
+      await recordCancelStep(pool, {
+        id: candidate.id,
+        storeId,
+        expectedStatus: candidate.status,
+        change: plan.change,
+        audit: { eventType: 'execution', outcome: plan.outcome, detail: plan.detail, actor: RECONCILE_ACTOR },
+      });
+      results.push(`${plan.change.status}/${plan.change.reasonCode}`);
+    }
+    return results;
+  }
+
+  async function quietly<T>(work: () => Promise<T>): Promise<T> {
+    const stderr = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      return await work();
+    } finally {
+      stderr.mockRestore();
+    }
+  }
+
+  it('reconcile: a lost store answer ends with exactly one cancel, a free order, a replay of succeeded', async () => {
+    const store = new FakeStore();
+    store.orders.set('320', snapshot('320'));
+    store.lostAnswers.add('320');
+    const key = newKey();
+    expect(summary(await quietly(() => cancel(store, '320', key)))).toBe('unknown/UNPAID_ORDER');
+    expect(summary(await cancel(store, '320'))).toBe('CANCEL_PENDING');
+
+    expect(await reconcileCancels(store, '320')).toEqual(['succeeded/UNPAID_ORDER']);
+    expect(await reconcileCancels(store, '320')).toEqual([]); // nothing open any more
+    const again = await cancel(store, '320', key);
+    expect(again.ok && again.data).toMatchObject({ status: 'succeeded', replayed: true });
+    expect(summary(await cancel(store, '320'))).toBe('rejected/ALREADY_CANCELLED'); // free, live re-fetch
+    expect(store.cancelCalls).toBe(1);
+    expect(store.restocks.get('320')).toBe(1);
+    const [first] = await rowsFor('320');
+    expect(first).toMatchObject({ status: 'succeeded', decision: 'AUTO_APPROVE', reason_code: 'UNPAID_ORDER' });
+    expect((await auditFor(first.id)).map((a) => `${a.event_type}:${a.outcome}:${a.actor}`)).toEqual([
+      'decision:null:stdio',
+      'execution:unknown:stdio',
+      'execution:reconciled:found:script:reconcile',
+      'replay:succeeded:stdio',
+    ]);
+  });
+
+  it('reconcile: the database failed after the store cancelled -> in_progress is finished as succeeded', async () => {
+    const store = new FakeStore();
+    store.orders.set('321', snapshot('321'));
+    let connects = 0;
+    const failingDb: RequestsDb = {
+      query: pool.query.bind(pool) as RequestsDb['query'],
+      connect: (async () => {
+        connects += 1;
+        if (connects === 2) throw new Error('database went away');
+        return pool.connect();
+      }) as RequestsDb['connect'],
+    };
+    await expect(quietly(() => cancel(store, '321', newKey(), failingDb))).rejects.toThrow('database went away');
+    expect(await reconcileCancels(store, '321')).toEqual(['succeeded/UNPAID_ORDER']);
+    expect((await rowsFor('321'))[0]).toMatchObject({ status: 'succeeded', decision: 'AUTO_APPROVE' });
+    expect(store.cancelCalls).toBe(1);
+  });
+
+  it('reconcile: the store never cancelled -> failed NOT_IN_STORE; a new request then cancels once', async () => {
+    const store = new FakeStore();
+    store.orders.set('322', snapshot('322'));
+    store.answers.set('322', { outcome: 'unknown' }); // no answer, and nothing happened in the store
+    expect(summary(await quietly(() => cancel(store, '322')))).toBe('unknown/UNPAID_ORDER');
+    expect(store.orders.get('322')?.status).toBe('on_hold');
+
+    expect(await reconcileCancels(store, '322')).toEqual(['failed/NOT_IN_STORE']);
+    store.answers.delete('322');
+    expect(summary(await cancel(store, '322'))).toBe('succeeded/UNPAID_ORDER');
+    expect(store.cancelCalls).toBe(2);
+    expect(store.restocks.get('322')).toBe(1);
+  });
+
+  it('reconcile: an order that is gone, or a store that does not answer, changes nothing', async () => {
+    const store = new FakeStore();
+    store.orders.set('323', snapshot('323'));
+    store.lostAnswers.add('323');
+    expect(summary(await quietly(() => cancel(store, '323')))).toBe('unknown/UNPAID_ORDER');
+    store.readErrors.set('323', 'UNAVAILABLE');
+    expect(await reconcileCancels(store, '323')).toEqual(['later']);
+    store.readErrors.delete('323');
+    store.orders.delete('323');
+    expect(await reconcileCancels(store, '323')).toEqual(['alert']);
+    expect((await rowsFor('323'))[0]).toMatchObject({ status: 'unknown' });
+    expect(summary(await cancel(store, '323'))).toBe('CANCEL_PENDING'); // still locked for a person
   });
 
   it('leaves no connection checked out', () => {

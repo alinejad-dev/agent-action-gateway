@@ -1,21 +1,19 @@
 import { createInterface } from 'node:readline/promises';
-import {
-  planReconcile,
-  SAFE_DELAY_SECONDS,
-  type ReconcileCandidate,
-  type ReconcilePlan,
-} from '../actions/reconcileRefund.js';
+import { planCancelReconcile, readCancelStoreView } from '../actions/reconcileCancel.js';
+import { planReconcile, SAFE_DELAY_SECONDS, type ReconcilePlan } from '../actions/reconcileRefund.js';
 import { config } from '../config.js';
+import { listCancelReconcileCandidates, recordCancelStep } from '../db/cancelRequests.js';
 import { pool } from '../db/pool.js';
 import { listReconcileCandidates, RECONCILE_ACTOR, recordStep } from '../db/refundRequests.js';
 import { loadPolicy } from '../policy/policyFile.js';
 import { createWooAdapter } from '../woo/adapter.js';
 import { formatCents } from '../woo/money.js';
 
-// Finishes this store's refund requests that never got a clear store answer, after "yes":
+// Finishes this store's refund and cancel requests that never got a clear store answer, after "yes":
 // unknown (the store did not confirm) and in_progress (the process stopped), once they are older than
-// the safe delay. Looks each one up in the store by its request id (read key only: this script
-// cannot change the store), then: found -> succeeded, absent -> failed, anything unclear -> unchanged.
+// the safe delay. Reads the store with the read key only (this script cannot change the store):
+// a refund is looked up by its request id (found -> succeeded, absent -> failed), a cancel by the order's
+// status (cancelled -> succeeded, still cancellable -> failed); anything unclear -> unchanged.
 // Each change is saved in its own transaction together with its audit entry (actor script:reconcile).
 // Run: npm run requests:reconcile
 async function ask(question: string): Promise<string> {
@@ -31,20 +29,26 @@ function describePlan(plan: ReconcilePlan): string {
   if (plan.kind === 'alert') return 'no change, a person must check';
   if (plan.kind === 'later') return 'no change, try again later';
   const { status, reasonCode, storeRefundId } = plan.change;
-  return status === 'succeeded' ? `succeeded (store refund ${storeRefundId})` : `${status} (${reasonCode})`;
+  if (status !== 'succeeded') return `${status} (${reasonCode})`;
+  return storeRefundId === null ? 'succeeded' : `succeeded (store refund ${storeRefundId})`;
 }
 
+type Apply = Extract<ReconcilePlan, { kind: 'apply' }>;
+type Planned = { id: string; orderId: string; plan: ReconcilePlan; save: (plan: Apply) => Promise<unknown> };
+
 async function main(): Promise<number> {
-  const { store } = loadPolicy();
+  const { store, cancel } = loadPolicy();
   const minutes = SAFE_DELAY_SECONDS / 60;
-  const { candidates, recent } = await listReconcileCandidates(pool, {
-    storeId: store.storeId,
-    minAgeSeconds: SAFE_DELAY_SECONDS,
-  });
+  const options = { storeId: store.storeId, minAgeSeconds: SAFE_DELAY_SECONDS };
+  const refunds = await listReconcileCandidates(pool, options);
+  const cancels = await listCancelReconcileCandidates(pool, options);
+  const recent = refunds.recent + cancels.recent;
   const recentNote =
     recent === 0 ? '' : `${recent} newer open request(s) left alone: they may still be running.`;
-  if (candidates.length === 0) {
-    console.log(`No open refund requests older than ${minutes} minutes in store ${store.storeId}. Nothing to do.`);
+  if (refunds.candidates.length === 0 && cancels.candidates.length === 0) {
+    console.log(
+      `No open refund or cancel requests older than ${minutes} minutes in store ${store.storeId}. Nothing to do.`,
+    );
     if (recentNote !== '') console.log(recentNote);
     return 0;
   }
@@ -57,27 +61,57 @@ async function main(): Promise<number> {
     refundFlags: { apiRefund: store.apiRefund, apiRestock: store.apiRestock }, // not used: no write key
   });
 
-  console.log(`Open refund requests older than ${minutes} minutes in store ${store.storeId}, checked in the store:`);
-  const toApply: { candidate: ReconcileCandidate; plan: Extract<ReconcilePlan, { kind: 'apply' }> }[] = [];
-  let alerts = 0;
-  for (const candidate of candidates) {
-    const amount = `${formatCents(candidate.amountCents)} ${candidate.currency}`;
+  console.log(
+    `Open refund and cancel requests older than ${minutes} minutes in store ${store.storeId}, checked in the store:`,
+  );
+  const planned: Planned[] = [];
+  for (const candidate of refunds.candidates) {
     const was = candidate.decision === null ? `${candidate.status}, no decision` : candidate.status;
     const plan = planReconcile(
       candidate,
       await adapter.findRefund({ orderId: candidate.orderId, requestId: candidate.id }),
     );
-    console.log(`  ${candidate.id}  order ${candidate.orderId}  ${amount}  ${was} -> ${describePlan(plan)}`);
-    if (plan.kind === 'apply') {
-      toApply.push({ candidate, plan });
-      if (plan.warning !== null) console.log(`    ${plan.warning}`);
-    } else {
-      console.log(`    ${plan.message}`);
-      if (plan.kind === 'alert') alerts += 1;
-    }
+    const amount = `${formatCents(candidate.amountCents)} ${candidate.currency}`;
+    console.log(`  refund ${candidate.id}  order ${candidate.orderId}  ${amount}  ${was} -> ${describePlan(plan)}`);
+    planned.push({
+      id: candidate.id,
+      orderId: candidate.orderId,
+      plan,
+      save: (apply) =>
+        recordStep(pool, {
+          id: candidate.id,
+          expectedStatus: candidate.status,
+          change: apply.change,
+          audit: { eventType: 'execution', outcome: apply.outcome, detail: apply.detail, actor: RECONCILE_ACTOR },
+        }),
+    });
+    printNote(plan);
+  }
+  for (const candidate of cancels.candidates) {
+    const was = candidate.decision === null ? `${candidate.status}, no decision` : candidate.status;
+    const view = await readCancelStoreView(adapter, candidate.orderId);
+    const plan = planCancelReconcile(candidate, view, cancel.cancellableStatuses);
+    const seen = view.outcome === 'order' ? `store: ${view.status}` : `store: ${view.outcome}`;
+    console.log(`  cancel ${candidate.id}  order ${candidate.orderId}  ${seen}  ${was} -> ${describePlan(plan)}`);
+    planned.push({
+      id: candidate.id,
+      orderId: candidate.orderId,
+      plan,
+      save: (apply) =>
+        recordCancelStep(pool, {
+          id: candidate.id,
+          storeId: store.storeId,
+          expectedStatus: candidate.status,
+          change: apply.change,
+          audit: { eventType: 'execution', outcome: apply.outcome, detail: apply.detail, actor: RECONCILE_ACTOR },
+        }),
+    });
+    printNote(plan);
   }
   if (recentNote !== '') console.log(recentNote);
+  const alerts = planned.filter((p) => p.plan.kind === 'alert').length;
   const alertNote = alerts === 0 ? '' : `${alerts} request(s) need a person: see the ALERT line(s) above.`;
+  const toApply = planned.filter((p): p is Planned & { plan: Apply } => p.plan.kind === 'apply');
   if (toApply.length === 0) {
     console.log('Nothing to change. Nothing was sent to the store.');
     if (alertNote !== '') console.log(alertNote);
@@ -93,25 +127,29 @@ async function main(): Promise<number> {
 
   let applied = 0;
   let errors = 0;
-  for (const { candidate, plan } of toApply) {
+  for (const { id, orderId, plan, save } of toApply) {
     try {
-      await recordStep(pool, {
-        id: candidate.id,
-        expectedStatus: candidate.status,
-        change: plan.change,
-        audit: { eventType: 'execution', outcome: plan.outcome, detail: plan.detail, actor: RECONCILE_ACTOR },
-      });
+      await save(plan);
       applied += 1;
-      console.log(`  ${plan.change.status}  ${candidate.id}  order ${candidate.orderId}`);
+      console.log(`  ${plan.change.status}  ${id}  order ${orderId}`);
     } catch (error) {
       errors += 1;
       const message = error instanceof Error ? error.message : 'unknown error';
-      console.error(`  ERROR  ${candidate.id}  order ${candidate.orderId}: ${message}`);
+      console.error(`  ERROR  ${id}  order ${orderId}: ${message}`);
     }
   }
   console.log(`Reconciled ${applied} of ${toApply.length}. Nothing was sent to the store.`);
   if (alertNote !== '') console.log(alertNote);
   return alerts === 0 && errors === 0 ? 0 : 1;
+}
+
+/** The line under a plan: the warning of a change, or the message of an alert / "try again later". */
+function printNote(plan: ReconcilePlan): void {
+  if (plan.kind === 'apply') {
+    if (plan.warning !== null) console.log(`    ${plan.warning}`);
+  } else {
+    console.log(`    ${plan.message}`);
+  }
 }
 
 main()
