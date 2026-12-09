@@ -5,6 +5,7 @@ import {
   RefundInputSchema,
   refundRequestHash,
 } from '../src/actions/refundInput.js';
+import { MAX_ORDER_ID } from '../src/store/orderId.js';
 
 // A valid input; each case below changes one thing.
 function validInput(): Record<string, unknown> {
@@ -39,8 +40,13 @@ describe('RefundInputSchema', () => {
     expect(RefundInputSchema.safeParse(input).success).toBe(true);
   });
 
-  it('accepts the largest order id', () => {
-    expect(RefundInputSchema.safeParse({ ...validInput(), order_id: 1_000_000_000 }).success).toBe(true);
+  // 5678901234567 has 13 digits, like a Shopify order id.
+  it.each([1, 5_678_901_234_567, MAX_ORDER_ID])('accepts the order id %i', (orderId) => {
+    expect(RefundInputSchema.safeParse({ ...validInput(), order_id: orderId }).success).toBe(true);
+  });
+
+  it('the largest order id is 2^53 - 1, the largest whole number a JSON number keeps exactly', () => {
+    expect(MAX_ORDER_ID).toBe(9_007_199_254_740_991);
   });
 
   // [name, change, path that must be named]
@@ -52,7 +58,7 @@ describe('RefundInputSchema', () => {
     ['negative order_id', (i) => { i.order_id = -20; }, 'order_id'],
     ['order_id with a fraction', (i) => { i.order_id = 20.5; }, 'order_id'],
     ['order_id as a string', (i) => { i.order_id = '20'; }, 'order_id'],
-    ['order_id above 1,000,000,000', (i) => { i.order_id = 1_000_000_001; }, 'order_id'],
+    ['order_id above 2^53 - 1', (i) => { i.order_id = MAX_ORDER_ID + 1; }, 'order_id'],
     ['missing amount', (i) => { delete i.amount; }, 'amount'],
     ['amount as a number', (i) => { i.amount = 18; }, 'amount'],
     ['amount 0.00', (i) => { i.amount = '0.00'; }, 'amount'],
@@ -114,6 +120,11 @@ describe('readRefundInput', () => {
       idempotencyKey: 'refund-20-a1b2c3',
     });
     expect(Object.isFrozen(request)).toBe(true);
+  });
+
+  it('keeps every digit of a long order id', () => {
+    const request = readRefundInput(RefundInputSchema.parse({ ...validInput(), order_id: 5_678_901_234_567 }));
+    expect(request.orderId).toBe('5678901234567');
   });
 
   it('throws on input that did not pass the schema (a bug, not a user error)', () => {

@@ -3,6 +3,7 @@
 // before any of our code runs, so nothing the model writes can reach the store or the database.
 import { createHash } from 'node:crypto';
 import * as z from 'zod/v4';
+import { MAX_ORDER_ID } from '../store/orderId.js';
 import { parseMoneyToCents } from '../woo/money.js';
 
 /** The largest amount the database column (integer) can hold: 2^31 - 1 cents. */
@@ -19,7 +20,7 @@ export const RefundInputSchema = z.strictObject({
     .number()
     .int()
     .positive()
-    .max(1_000_000_000)
+    .max(MAX_ORDER_ID)
     .describe('The numeric WooCommerce order ID, e.g. 20'),
   amount: z
     .string()

@@ -1,5 +1,6 @@
 import type { McpServer } from '@modelcontextprotocol/server';
 import * as z from 'zod/v4';
+import { MAX_ORDER_ID } from '../store/orderId.js';
 import { getOrder } from '../woo/orders.js';
 import { failFromError, ok } from './envelope.js';
 
@@ -16,7 +17,7 @@ export function registerGetOrderTool(server: McpServer): void {
           .number()
           .int()
           .positive()
-          .max(1_000_000_000)
+          .max(MAX_ORDER_ID)
           .describe('The numeric WooCommerce order ID, e.g. 20'),
       }),
       annotations: { readOnlyHint: true, openWorldHint: true },

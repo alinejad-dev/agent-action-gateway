@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { CancelInputSchema, cancelRequestHash, readCancelInput } from '../src/actions/cancelInput.js';
 import { refundRequestHash } from '../src/actions/refundInput.js';
+import { MAX_ORDER_ID } from '../src/store/orderId.js';
 
 // A valid input; each case below changes one thing.
 function validInput(): Record<string, unknown> {
@@ -18,7 +19,8 @@ describe('CancelInputSchema', () => {
     expect(CancelInputSchema.safeParse(validInput()).success).toBe(true);
   });
 
-  it.each([1, 1_000_000_000])('accepts the order id %i', (orderId) => {
+  // 5678901234567 has 13 digits, like a Shopify order id.
+  it.each([1, 5_678_901_234_567, MAX_ORDER_ID])('accepts the order id %i', (orderId) => {
     expect(CancelInputSchema.safeParse({ ...validInput(), order_id: orderId }).success).toBe(true);
   });
 
@@ -51,10 +53,11 @@ describe('CancelInputSchema', () => {
     ['negative', -26],
     ['a fraction', 26.5],
     ['a string', '26'],
-    ['above 1,000,000,000', 1_000_000_001],
+    ['above 2^53 - 1', MAX_ORDER_ID + 1],
     ['null', null],
   ])('refuses an order id that is %s', (_name, orderId) => {
-    expect(problemPaths({ ...validInput(), order_id: orderId })).toEqual(['order_id']);
+    // Above 2^53 - 1 both .int() and .max() report it: the same path twice is fine.
+    expect([...new Set(problemPaths({ ...validInput(), order_id: orderId }))]).toEqual(['order_id']);
   });
 
   it.each<[string, unknown]>([
@@ -80,6 +83,11 @@ describe('readCancelInput', () => {
     const input = readCancelInput(CancelInputSchema.parse(validInput()));
     expect(input).toEqual({ orderId: '26', idempotencyKey: 'cancel-26-a1b2c3' });
     expect(Object.isFrozen(input)).toBe(true);
+  });
+
+  it('keeps every digit of a long order id', () => {
+    const input = readCancelInput(CancelInputSchema.parse({ ...validInput(), order_id: 5_678_901_234_567 }));
+    expect(input.orderId).toBe('5678901234567');
   });
 });
 

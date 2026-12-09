@@ -3,13 +3,14 @@
 // so an extra field is refused by the MCP SDK before any of our code runs.
 import { createHash } from 'node:crypto';
 import * as z from 'zod/v4';
+import { MAX_ORDER_ID } from '../store/orderId.js';
 
 export const CancelInputSchema = z.strictObject({
   order_id: z
     .number()
     .int()
     .positive()
-    .max(1_000_000_000)
+    .max(MAX_ORDER_ID)
     .describe('The numeric WooCommerce order ID, e.g. 26'),
   idempotency_key: z
     .string()
