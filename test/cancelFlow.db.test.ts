@@ -19,7 +19,7 @@ import { listCancelReconcileCandidates, recordCancelStep } from '../src/db/cance
 import { RECONCILE_ACTOR, type RequestsDb } from '../src/db/refundRequests.js';
 import { loadPolicy } from '../src/policy/policyFile.js';
 import type { CancelResult, OrderSnapshot, RefundResult, StoreAdapter } from '../src/store/adapter.js';
-import { WooError, type WooErrorKind } from '../src/woo/errors.js';
+import { StoreError, type StoreErrorKind } from '../src/store/errors.js';
 
 const ENABLED = process.env.GATEWAY_DB_TEST === '1';
 const LOCAL_HOSTS = ['localhost', '127.0.0.1', '::1'];
@@ -30,7 +30,7 @@ const NOW = new Date('2026-12-06T12:00:00Z');
 class FakeStore implements StoreAdapter {
   readonly platform = 'woocommerce';
   readonly orders = new Map<string, OrderSnapshot>();
-  readonly readErrors = new Map<string, WooErrorKind>();
+  readonly readErrors = new Map<string, StoreErrorKind>();
   readonly answers = new Map<string, CancelResult>(); // a fixed store answer for an order
   readonly lostAnswers = new Set<string>(); // the order is cancelled, but the answer never arrives
   readonly requestIds = new Map<string, string>(); // gateway_request_id meta: the last writer wins
@@ -47,9 +47,9 @@ class FakeStore implements StoreAdapter {
   async getOrder(orderId: string): Promise<OrderSnapshot> {
     await this.pause();
     const kind = this.readErrors.get(orderId);
-    if (kind !== undefined) throw new WooError(kind, 'fake store');
+    if (kind !== undefined) throw new StoreError(kind, 'fake store');
     const order = this.orders.get(orderId);
-    if (order === undefined) throw new WooError('NOT_FOUND', 'Resource not found');
+    if (order === undefined) throw new StoreError('NOT_FOUND', 'Resource not found');
     return { ...order };
   }
 

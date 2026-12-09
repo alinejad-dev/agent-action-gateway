@@ -5,7 +5,7 @@ import { cancelRequestHash, type CancelInput } from '../src/actions/cancelInput.
 import type { RequestsDb } from '../src/db/refundRequests.js';
 import { loadPolicy } from '../src/policy/policyFile.js';
 import type { CancelRequest, CancelResult, OrderSnapshot, StoreAdapter } from '../src/store/adapter.js';
-import { WooError, type WooErrorKind } from '../src/woo/errors.js';
+import { StoreError, type StoreErrorKind } from '../src/store/errors.js';
 
 // No database and no store here: a fake pool and a fake adapter write into one shared timeline,
 // so the tests can prove the ORDER of the steps. The SQL itself is tested against a real Postgres
@@ -342,7 +342,7 @@ describe('runCancel: the order cannot be read', () => {
     const t = setup(
       [{ rows: [dbRow()] }, ...step(dbRow({ status: 'rejected', decision: 'REJECT',
         reason_code: 'ORDER_NOT_FOUND' }))],
-      new WooError('NOT_FOUND', 'Resource not found', 404),
+      new StoreError('NOT_FOUND', 'Resource not found', 404),
     );
     const answer = await runCancel(t.deps, input(), 'stdio');
     expect(t.queries[2]?.params).toEqual([ID, 'lumio-demo', 'in_progress', 'rejected', 'REJECT', 'ORDER_NOT_FOUND',
@@ -357,12 +357,12 @@ describe('runCancel: the order cannot be read', () => {
     expect(logged()).toEqual([]);
   });
 
-  it.each<WooErrorKind>(['UNAVAILABLE', 'AUTH', 'BAD_RESPONSE'])(
+  it.each<StoreErrorKind>(['UNAVAILABLE', 'AUTH', 'BAD_RESPONSE'])(
     '%s: saves failed / STORE_UNAVAILABLE, logs the kind and answers STORE_UNAVAILABLE',
     async (kind) => {
       const t = setup(
         [{ rows: [dbRow()] }, ...step(dbRow({ status: 'failed', reason_code: 'STORE_UNAVAILABLE' }))],
-        new WooError(kind, 'store said no'),
+        new StoreError(kind, 'store said no'),
       );
       const answer = await runCancel(t.deps, input(), 'stdio');
       expect(t.queries[2]?.params).toEqual([ID, 'lumio-demo', 'in_progress', 'failed', null, 'STORE_UNAVAILABLE',
@@ -374,7 +374,7 @@ describe('runCancel: the order cannot be read', () => {
     },
   );
 
-  it('an error that is not a WooError is thrown and nothing else is written', async () => {
+  it('an error that is not a StoreError is thrown and nothing else is written', async () => {
     const bug = new Error('bug in the adapter');
     const t = setup([{ rows: [dbRow()] }], bug);
     await expect(runCancel(t.deps, input(), 'stdio')).rejects.toBe(bug);

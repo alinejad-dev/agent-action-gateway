@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { StoreError } from '../src/store/errors.js';
 import { fail, failFromError, ok } from '../src/tools/envelope.js';
-import { WooError } from '../src/woo/errors.js';
 
 type Result = ReturnType<typeof ok>;
 
@@ -39,12 +39,12 @@ describe('failFromError()', () => {
   });
 
   it('maps a WooCommerce 404 to ORDER_NOT_FOUND', () => {
-    const result = failFromError(new WooError('NOT_FOUND', 'Resource not found', 404));
+    const result = failFromError(new StoreError('NOT_FOUND', 'Resource not found', 404));
     expect(body(result)).toMatchObject({ ok: false, error: { code: 'ORDER_NOT_FOUND' } });
   });
 
   it('maps store auth errors to STORE_UNAVAILABLE without leaking details to the model', () => {
-    const result = failFromError(new WooError('AUTH', 'Store rejected our credentials', 401));
+    const result = failFromError(new StoreError('AUTH', 'Store rejected our credentials', 401));
     expect(body(result)).toMatchObject({ ok: false, error: { code: 'STORE_UNAVAILABLE' } });
     expect(result.content[0]?.text).not.toContain('credentials');
     expect(logSpy).toHaveBeenCalled(); // details go to stderr for the operator instead

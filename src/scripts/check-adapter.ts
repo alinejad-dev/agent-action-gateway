@@ -6,8 +6,8 @@
 // answers 'absent' for a request id that was never used.
 import { randomUUID } from 'node:crypto';
 import { config } from '../config.js';
+import { StoreError } from '../store/errors.js';
 import { createWooAdapter } from '../woo/adapter.js';
-import { WooError } from '../woo/errors.js';
 import { formatCents } from '../woo/money.js';
 
 const DEMO_ORDER_IDS = ['20', '21', '22', '23', '24', '25', '26'];
@@ -37,7 +37,7 @@ for (const orderId of orderIds) {
         `unused request id: ${refund.outcome}`,
     );
   } catch (error) {
-    if (error instanceof WooError) {
+    if (error instanceof StoreError) {
       console.log(`#${orderId}  ${error.kind}`);
     } else {
       throw error;

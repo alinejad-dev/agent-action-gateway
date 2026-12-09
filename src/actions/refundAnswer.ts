@@ -3,8 +3,8 @@
 // so a replay with the same idempotency key can never answer differently from the first call.
 import type { RefundDecision } from '../policy/refund.js';
 import type { RefundResult } from '../store/adapter.js';
+import type { StoreErrorKind } from '../store/errors.js';
 import type { ErrorCode } from '../tools/envelope.js';
-import type { WooErrorKind } from '../woo/errors.js';
 import { formatCents } from '../woo/money.js';
 
 /** gateway.action_requests.status */
@@ -30,7 +30,7 @@ export type RowChange = Readonly<{
 }>;
 
 /** The live re-fetch of the order failed: nothing was sent to the store. */
-export function rowAfterReadError(kind: WooErrorKind): RowChange {
+export function rowAfterReadError(kind: StoreErrorKind): RowChange {
   if (kind === 'NOT_FOUND') {
     return {
       status: 'rejected',

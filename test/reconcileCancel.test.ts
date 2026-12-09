@@ -6,7 +6,7 @@ import {
   type CancelStoreView,
 } from '../src/actions/reconcileCancel.js';
 import type { OrderSnapshot, OrderStatus } from '../src/store/adapter.js';
-import { WooError } from '../src/woo/errors.js';
+import { StoreError } from '../src/store/errors.js';
 
 const ID = '5f0c2a7e-8b1d-4c3e-9a6f-2d4b8e1c7a90';
 const VERSION = '2026-12-06.1+86a46229e277';
@@ -208,12 +208,12 @@ describe('readCancelStoreView', () => {
   });
 
   it('NOT_FOUND -> not_found', async () => {
-    const adapter = { getOrder: async () => Promise.reject(new WooError('NOT_FOUND', 'Order not found', 404)) };
+    const adapter = { getOrder: async () => Promise.reject(new StoreError('NOT_FOUND', 'Order not found', 404)) };
     await expect(readCancelStoreView(adapter, '27')).resolves.toEqual({ outcome: 'not_found' });
   });
 
   it.each(['AUTH', 'UNAVAILABLE', 'BAD_RESPONSE'] as const)('%s -> unknown', async (kind) => {
-    const adapter = { getOrder: async () => Promise.reject(new WooError(kind, 'store error')) };
+    const adapter = { getOrder: async () => Promise.reject(new StoreError(kind, 'store error')) };
     await expect(readCancelStoreView(adapter, '27')).resolves.toEqual({ outcome: 'unknown' });
   });
 

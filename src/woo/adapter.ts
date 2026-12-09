@@ -14,7 +14,7 @@ import type {
   RefundResult,
   StoreAdapter,
 } from '../store/adapter.js';
-import { WooError } from './errors.js';
+import { StoreError } from '../store/errors.js';
 import type { WooKeyPair } from './keys.js';
 import { formatCents, parseMoneyToCents, refundTotalToCents } from './money.js';
 import { readDataOrThrow, storeRequest, type FetchLike, type StoreAnswer } from './request.js';
@@ -109,7 +109,7 @@ export function createWooAdapter(options: WooAdapterOptions): StoreAdapter {
     async getOrder(orderId: string): Promise<OrderSnapshot> {
       // A WooCommerce order id is a positive number; anything else cannot exist.
       if (!ORDER_ID.test(orderId)) {
-        throw new WooError('NOT_FOUND', 'Resource not found');
+        throw new StoreError('NOT_FOUND', 'Resource not found');
       }
       const answer = await storeRequest(
         { baseUrl, keys: readKeys, method: 'GET', path: `/orders/${orderId}` },
@@ -117,7 +117,7 @@ export function createWooAdapter(options: WooAdapterOptions): StoreAdapter {
       );
       const parsed = WooSnapshotSchema.safeParse(readDataOrThrow(answer));
       if (!parsed.success || String(parsed.data.id) !== orderId) {
-        throw new WooError('BAD_RESPONSE', 'Unexpected order shape from store');
+        throw new StoreError('BAD_RESPONSE', 'Unexpected order shape from store');
       }
       return toSnapshot(parsed.data, deliveredMetaKey);
     },
@@ -279,17 +279,17 @@ function readCancelAnswer(answer: StoreAnswer | null, orderId: string): CancelRe
 function toSnapshot(order: WooSnapshotData, deliveredMetaKey: string): OrderSnapshot {
   // A trashed order still answers 200 (measured), but for the gateway it does not exist.
   if (order.status === 'trash') {
-    throw new WooError('NOT_FOUND', 'Resource not found');
+    throw new StoreError('NOT_FOUND', 'Resource not found');
   }
   const totalCents = parseMoneyToCents(order.total);
   if (totalCents === null || totalCents < 0 || !CURRENCY.test(order.currency)) {
-    throw new WooError('BAD_RESPONSE', 'Unexpected order amount or currency from store');
+    throw new StoreError('BAD_RESPONSE', 'Unexpected order amount or currency from store');
   }
   let refundedCents = 0;
   for (const refund of order.refunds) {
     const cents = refundTotalToCents(refund.total);
     if (cents === null) {
-      throw new WooError('BAD_RESPONSE', 'Unexpected refund amount from store');
+      throw new StoreError('BAD_RESPONSE', 'Unexpected refund amount from store');
     }
     refundedCents += cents;
   }

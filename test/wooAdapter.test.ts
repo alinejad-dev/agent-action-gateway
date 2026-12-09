@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
+import { StoreError, type StoreErrorKind } from '../src/store/errors.js';
 import { createWooAdapter, readCalendarDate, type WooAdapterOptions } from '../src/woo/adapter.js';
-import { WooError, type WooErrorKind } from '../src/woo/errors.js';
 import type { FetchLike } from '../src/woo/request.js';
 
 // Fake credentials used only in tests.
@@ -50,12 +50,12 @@ function adapterAnswering(answer: Answer, overrides: Partial<WooAdapterOptions> 
   return { adapter, urls, bodies };
 }
 
-async function errorKind(promise: Promise<unknown>): Promise<WooErrorKind | 'no error' | 'other error'> {
+async function errorKind(promise: Promise<unknown>): Promise<StoreErrorKind | 'no error' | 'other error'> {
   try {
     await promise;
     return 'no error';
   } catch (error) {
-    return error instanceof WooError ? error.kind : 'other error';
+    return error instanceof StoreError ? error.kind : 'other error';
   }
 }
 

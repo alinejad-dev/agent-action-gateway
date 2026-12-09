@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { WooError } from '../src/woo/errors.js';
+import { StoreError } from '../src/store/errors.js';
 import { readDataOrThrow, storeRequest, type FetchLike, type StoreRequest } from '../src/woo/request.js';
 
 // Fake credentials used only in tests.
@@ -208,12 +208,12 @@ describe('storeRequest: refuses invalid arguments before sending anything', () =
 });
 
 describe('readDataOrThrow: what a read makes of an answer', () => {
-  function thrown(fn: () => unknown): WooError | null {
+  function thrown(fn: () => unknown): StoreError | null {
     try {
       fn();
       return null;
     } catch (error) {
-      return error instanceof WooError ? error : null;
+      return error instanceof StoreError ? error : null;
     }
   }
 

@@ -7,7 +7,7 @@ import { claimRefund, recordReplay, recordStep, type RequestsDb } from '../db/re
 import type { RefundPolicy } from '../policy/policyFile.js';
 import { calendarDateIn, decideRefund } from '../policy/refund.js';
 import type { OrderSnapshot, RefundResult, StoreAdapter } from '../store/adapter.js';
-import { WooError } from '../woo/errors.js';
+import { StoreError } from '../store/errors.js';
 import {
   answerFromRow,
   KEY_REUSED_ANSWER,
@@ -70,7 +70,7 @@ async function runClaimed(deps: RefundFlowDeps, row: StoredRefundRequest, orderI
   try {
     order = await deps.adapter.getOrder(orderId);
   } catch (error) {
-    if (!(error instanceof WooError)) {
+    if (!(error instanceof StoreError)) {
       throw error;
     }
     if (error.kind !== 'NOT_FOUND') {

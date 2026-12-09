@@ -3,7 +3,7 @@
 // store shows now. readCancelStoreView makes the one store call it needs: getOrder, with the read key.
 // Nothing here ever asks the store to cancel: the worst it does is leave a row open for a person.
 import type { OrderStatus, StoreAdapter } from '../store/adapter.js';
-import { WooError } from '../woo/errors.js';
+import { StoreError } from '../store/errors.js';
 import type { ReconcilePlan } from './reconcileRefund.js';
 import type { Decision } from './refundAnswer.js';
 
@@ -33,7 +33,7 @@ export async function readCancelStoreView(
     const order = await adapter.getOrder(orderId);
     return { outcome: 'order', status: order.status };
   } catch (error) {
-    if (!(error instanceof WooError)) {
+    if (!(error instanceof StoreError)) {
       throw error;
     }
     return error.kind === 'NOT_FOUND' ? { outcome: 'not_found' } : { outcome: 'unknown' };

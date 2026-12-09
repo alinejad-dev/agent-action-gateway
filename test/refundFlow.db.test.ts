@@ -21,7 +21,7 @@ import {
 } from '../src/db/refundRequests.js';
 import { loadPolicy } from '../src/policy/policyFile.js';
 import type { FindRefundResult, OrderSnapshot, RefundResult, StoreAdapter } from '../src/store/adapter.js';
-import { WooError, type WooErrorKind } from '../src/woo/errors.js';
+import { StoreError, type StoreErrorKind } from '../src/store/errors.js';
 import { formatCents } from '../src/woo/money.js';
 
 const ENABLED = process.env.GATEWAY_DB_TEST === '1';
@@ -33,7 +33,7 @@ const NOW = new Date('2026-11-24T12:00:00Z');
 class FakeStore implements StoreAdapter {
   readonly platform = 'woocommerce';
   readonly orders = new Map<string, OrderSnapshot>();
-  readonly readErrors = new Map<string, WooErrorKind>();
+  readonly readErrors = new Map<string, StoreErrorKind>();
   readonly answers = new Map<string, RefundResult>(); // a fixed store answer for an order
   readonly lostAnswers = new Set<string>(); // the refund is recorded, but the answer never arrives
   readonly refunds: { orderId: string; requestId: string | undefined; storeRefundId: string; cents: number }[] = [];
@@ -50,9 +50,9 @@ class FakeStore implements StoreAdapter {
   async getOrder(orderId: string): Promise<OrderSnapshot> {
     await this.pause();
     const kind = this.readErrors.get(orderId);
-    if (kind !== undefined) throw new WooError(kind, 'fake store');
+    if (kind !== undefined) throw new StoreError(kind, 'fake store');
     const order = this.orders.get(orderId);
-    if (order === undefined) throw new WooError('NOT_FOUND', 'Resource not found');
+    if (order === undefined) throw new StoreError('NOT_FOUND', 'Resource not found');
     return { ...order };
   }
 

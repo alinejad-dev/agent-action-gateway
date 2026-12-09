@@ -2,7 +2,7 @@
 // Pure: no network and no config import, so the rules are tested without a store or a .env.
 
 import * as z from 'zod/v4';
-import { WooError } from './errors.js';
+import { StoreError } from '../store/errors.js';
 import { formatCents, refundTotalToCents } from './money.js';
 
 // Only the fields we need. Zod drops everything else -
@@ -44,7 +44,7 @@ function refundedCents(order: WooOrder): number {
   for (const refund of order.refunds) {
     const cents = refundTotalToCents(refund.total);
     if (cents === null) {
-      throw new WooError('BAD_RESPONSE', 'Unexpected refund amount from store');
+      throw new StoreError('BAD_RESPONSE', 'Unexpected refund amount from store');
     }
     sum += cents;
   }
@@ -78,10 +78,10 @@ function summarize(order: WooOrder): OrderSummary {
 export function readOrder(raw: unknown): OrderSummary {
   const parsed = WooOrderSchema.safeParse(raw);
   if (!parsed.success) {
-    throw new WooError('BAD_RESPONSE', 'Unexpected order shape from store');
+    throw new StoreError('BAD_RESPONSE', 'Unexpected order shape from store');
   }
   if (parsed.data.status === 'trash') {
-    throw new WooError('NOT_FOUND', 'Order is in the trash');
+    throw new StoreError('NOT_FOUND', 'Order is in the trash');
   }
   return summarize(parsed.data);
 }
@@ -90,7 +90,7 @@ export function readOrder(raw: unknown): OrderSummary {
 export function readOrderList(raw: unknown): OrderSummary[] {
   const parsed = z.array(WooOrderSchema).safeParse(raw);
   if (!parsed.success) {
-    throw new WooError('BAD_RESPONSE', 'Unexpected orders list shape from store');
+    throw new StoreError('BAD_RESPONSE', 'Unexpected orders list shape from store');
   }
   return parsed.data.filter((order) => order.status !== 'trash').map(summarize);
 }

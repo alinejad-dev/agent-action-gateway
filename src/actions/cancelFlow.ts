@@ -8,7 +8,7 @@ import type { RequestsDb } from '../db/refundRequests.js';
 import { decideCancel } from '../policy/cancel.js';
 import type { CancelPolicy } from '../policy/policyFile.js';
 import type { CancelResult, OrderSnapshot, StoreAdapter } from '../store/adapter.js';
-import { WooError } from '../woo/errors.js';
+import { StoreError } from '../store/errors.js';
 import {
   answerFromCancelRow,
   CANCEL_KEY_REUSED_ANSWER,
@@ -66,7 +66,7 @@ async function runClaimed(deps: CancelFlowDeps, row: StoredCancelRequest, orderI
   try {
     order = await deps.adapter.getOrder(orderId);
   } catch (error) {
-    if (!(error instanceof WooError)) {
+    if (!(error instanceof StoreError)) {
       throw error;
     }
     if (error.kind !== 'NOT_FOUND') {

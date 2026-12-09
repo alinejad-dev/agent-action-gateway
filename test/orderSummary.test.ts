@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { WooError } from '../src/woo/errors.js';
+import { StoreError } from '../src/store/errors.js';
 import { readOrder, readOrderList } from '../src/woo/summary.js';
 
 // Shaped like a real WooCommerce answer, including personal data the model must never see.
@@ -31,10 +31,10 @@ function errorKind(run: () => unknown): string {
   try {
     run();
   } catch (error) {
-    expect(error).toBeInstanceOf(WooError);
-    return (error as WooError).kind;
+    expect(error).toBeInstanceOf(StoreError);
+    return (error as StoreError).kind;
   }
-  throw new Error('expected WooError');
+  throw new Error('expected StoreError');
 }
 
 describe('readOrder', () => {

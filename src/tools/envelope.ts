@@ -1,4 +1,4 @@
-import { WooError } from '../woo/errors.js';
+import { StoreError } from '../store/errors.js';
 
 export type ErrorCode =
   | 'INVALID_INPUT'
@@ -34,7 +34,7 @@ export function fail(code: ErrorCode, message: string): ToolResult {
  * Technical details go to stderr for the operator — never to the model.
  */
 export function failFromError(error: unknown): ToolResult {
-  if (error instanceof WooError) {
+  if (error instanceof StoreError) {
     if (error.kind === 'NOT_FOUND') {
       return fail('ORDER_NOT_FOUND', 'No order exists with this ID.');
     }
