@@ -4,16 +4,16 @@
 //   npm run woo-write-key:set     -> asks for the key and the secret (hidden input), writes .env
 // The key is never printed, never passed on a command line (shell history) and never
 // typed into an editor. Only its length is shown.
-import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describeKeyProblem, resolveWriteKeys, type KeyPart } from '../woo/keys.js';
+import { writeFileAtomically } from './atomicWrite.js';
 import { upsertEnvValues } from './envFile.js';
 import { canPromptSecret, promptSecret, PromptCancelled } from './promptSecret.js';
 
 const projectRoot = fileURLToPath(new URL('../../', import.meta.url));
 const envPath = resolve(projectRoot, '.env');
-const envTempPath = resolve(projectRoot, '.env.tmp'); // gitignored by ".env.*"
 
 const KEY_VAR = 'WOO_WRITE_CONSUMER_KEY';
 const SECRET_VAR = 'WOO_WRITE_CONSUMER_SECRET';
@@ -34,22 +34,6 @@ function readEnvFile(): string {
     return readFileSync(envPath, 'utf8');
   } catch {
     throw new ScriptError('Cannot read .env in the project root. Copy .env.example to .env first.');
-  }
-}
-
-// Write a temporary file first, then rename it over .env: a crash in the middle
-// can never leave a half-written .env (it also holds the other keys and the DB password).
-function writeEnvFile(text: string): void {
-  try {
-    writeFileSync(envTempPath, text, 'utf8');
-    renameSync(envTempPath, envPath);
-  } catch (error) {
-    try {
-      rmSync(envTempPath, { force: true });
-    } catch {
-      // Keep the original error; a leftover .env.tmp is gitignored.
-    }
-    throw error;
   }
 }
 
@@ -149,7 +133,7 @@ async function setKey(): Promise<void> {
   const secret = await ask('secret', 'Consumer secret', env.WOO_CONSUMER_SECRET);
 
   try {
-    writeEnvFile(withWriteKey(envText, key, secret));
+    writeFileAtomically(envPath, withWriteKey(envText, key, secret));
   } catch (error) {
     throw new ScriptError(`Could not write .env (${describe(error)}). Nothing was changed.`);
   }

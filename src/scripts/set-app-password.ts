@@ -4,18 +4,18 @@
 // The plain password is generated here and never leaves this machine: the database only
 // receives a SCRAM-SHA-256 verifier (like psql's \password). It is never printed.
 // Admin credentials come from .env.admin, which the server never loads.
-import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 import * as z from 'zod/v4';
 import { dbConfig } from '../db/dbConfig.js';
 import { buildScramVerifier, generatePassword, SCRAM_VERIFIER } from '../db/scram.js';
+import { writeFileAtomically } from './atomicWrite.js';
 import { replaceEnvValues } from './envFile.js';
 
 const projectRoot = fileURLToPath(new URL('../../', import.meta.url));
 const envPath = resolve(projectRoot, '.env');
-const envTempPath = resolve(projectRoot, '.env.tmp'); // gitignored by ".env.*"
 
 // Fixed in code, never taken from input (it is placed inside the SQL statement).
 const APP_ROLE = 'gateway_app';
@@ -80,22 +80,6 @@ function readEnvFile(): string {
 // Throws if .env does not have exactly one DB_USER line and one DB_PASSWORD line.
 function withAppLogin(envText: string, password: string): string {
   return replaceEnvValues(envText, { DB_USER: appUser, DB_PASSWORD: password });
-}
-
-// Write a temporary file first, then rename it over .env: a crash in the middle
-// can never leave a half-written .env (it also holds the WooCommerce keys).
-function writeEnvFile(text: string): void {
-  try {
-    writeFileSync(envTempPath, text, 'utf8');
-    renameSync(envTempPath, envPath);
-  } catch (error) {
-    try {
-      rmSync(envTempPath, { force: true });
-    } catch {
-      // Keep the original error; a leftover .env.tmp is gitignored.
-    }
-    throw error;
-  }
 }
 
 // ---------- 3. Database ----------
@@ -209,7 +193,7 @@ async function rotate(): Promise<void> {
     // ALTER ROLE takes no bind parameters. The role name is a constant, and the verifier
     // was just checked against a pattern without quotes or backslashes.
     await client.query(`ALTER ROLE ${APP_ROLE} WITH LOGIN PASSWORD '${verifier}'`);
-    writeEnvFile(withAppLogin(envText, password));
+    writeFileAtomically(envPath, withAppLogin(envText, password));
     envWritten = true;
     await client.query('COMMIT');
   } catch (error) {
