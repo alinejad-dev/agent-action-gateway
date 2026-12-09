@@ -13,13 +13,13 @@ import type { WooKeyPair } from './woo/keys.js';
 import type { FetchLike } from './woo/request.js';
 
 /** Whether request_refund and cancel_order can be offered. Both need the write key AND the database. */
-export type RefundSetup =
+export type ActionSetup =
   | { state: 'enabled'; writeKeys: WooKeyPair; settings: DbSettings }
   | { state: 'off'; reason: string }
   | { state: 'broken'; problems: string[] };
 
 /** Pure: a broken database configuration stops the server; a missing one only switches the tool off. */
-export function decideRefundSetup(writeKeys: WooKeyPair | null, db: DbSettingsResult): RefundSetup {
+export function decideActionSetup(writeKeys: WooKeyPair | null, db: DbSettingsResult): ActionSetup {
   if (!db.ok) {
     return { state: 'broken', problems: db.problems };
   }
@@ -72,7 +72,7 @@ export function createRuntime(options: RuntimeOptions): RuntimeResult {
   }
 
   const dbOptions = options.readTextFile === undefined ? {} : { readTextFile: options.readTextFile };
-  const setup = decideRefundSetup(options.writeKeys, resolveDbSettings(options.env, dbOptions));
+  const setup = decideActionSetup(options.writeKeys, resolveDbSettings(options.env, dbOptions));
   if (setup.state === 'broken') {
     return { ok: false, header: 'Invalid database configuration. Check your .env file:', problems: setup.problems };
   }

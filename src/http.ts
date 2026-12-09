@@ -5,7 +5,7 @@ import {
   localhostOriginValidation,
   toNodeHandler,
 } from '@modelcontextprotocol/node';
-import { config, wooWriteKeys } from './config.js';
+import { runtimeOptions } from './config.js';
 import { httpConfig } from './http/httpConfig.js';
 import { createBearerCheck } from './http/auth.js';
 import { startRuntime } from './runtime.js';
@@ -16,15 +16,7 @@ import { createServer } from './server.js';
 const ALLOWED_HOSTS = ['localhost', '127.0.0.1', '[::1]', 'host.docker.internal'];
 
 // Built once per process: policy, store adapter, database pool. Exits on a broken configuration.
-const runtime = startRuntime(
-  {
-    baseUrl: config.WOO_BASE_URL,
-    readKeys: { key: config.WOO_CONSUMER_KEY, secret: config.WOO_CONSUMER_SECRET },
-    writeKeys: wooWriteKeys,
-    env: process.env,
-  },
-  'http',
-);
+const runtime = startRuntime(runtimeOptions, 'http');
 
 // Fresh McpServer per request (stateless); the action tools' dependencies are shared.
 const handler = createMcpHandler(() => createServer(runtime.refundTool, runtime.cancelTool));

@@ -1,6 +1,7 @@
 import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import * as z from 'zod/v4';
+import type { RuntimeOptions } from './runtime.js';
 import { resolveWriteKeys } from './woo/keys.js';
 
 // Load .env from the project root (not the current working directory),
@@ -45,3 +46,11 @@ export const config = parsed.data;
 
 // null when no write key is configured. Code that needs it must handle null (fail closed).
 export const wooWriteKeys = writeKeys.keys;
+
+// What both entry points (stdio and HTTP) pass to startRuntime, built in one place.
+export const runtimeOptions: RuntimeOptions = Object.freeze({
+  baseUrl: config.WOO_BASE_URL,
+  readKeys: Object.freeze({ key: config.WOO_CONSUMER_KEY, secret: config.WOO_CONSUMER_SECRET }),
+  writeKeys: wooWriteKeys,
+  env: process.env,
+});

@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
 import type { DbSettings } from '../src/db/dbSettings.js';
 import { DEFAULT_POLICY_PATH, loadPolicy } from '../src/policy/policyFile.js';
-import { createRuntime, decideRefundSetup, startRuntime, type RuntimeOptions } from '../src/runtime.js';
+import { createRuntime, decideActionSetup, startRuntime, type RuntimeOptions } from '../src/runtime.js';
 import type { FetchLike } from '../src/woo/request.js';
 
 // No .env, no database, no store: createRuntime builds the pool but never connects,
@@ -51,9 +51,9 @@ function policyFile(text: string): string {
   return path;
 }
 
-describe('decideRefundSetup', () => {
+describe('decideActionSetup', () => {
   it('enabled only with the write key AND the database', () => {
-    expect(decideRefundSetup(WRITE_KEYS, { ok: true, settings: SETTINGS })).toEqual({
+    expect(decideActionSetup(WRITE_KEYS, { ok: true, settings: SETTINGS })).toEqual({
       state: 'enabled',
       writeKeys: WRITE_KEYS,
       settings: SETTINGS,
@@ -61,21 +61,21 @@ describe('decideRefundSetup', () => {
   });
 
   it('off without the write key', () => {
-    expect(decideRefundSetup(null, { ok: true, settings: SETTINGS })).toEqual({
+    expect(decideActionSetup(null, { ok: true, settings: SETTINGS })).toEqual({
       state: 'off',
       reason: 'no store write key is configured',
     });
   });
 
   it('off without the database', () => {
-    expect(decideRefundSetup(WRITE_KEYS, { ok: true, settings: null })).toEqual({
+    expect(decideActionSetup(WRITE_KEYS, { ok: true, settings: null })).toEqual({
       state: 'off',
       reason: 'no database is configured',
     });
   });
 
   it('off without both', () => {
-    expect(decideRefundSetup(null, { ok: true, settings: null })).toEqual({
+    expect(decideActionSetup(null, { ok: true, settings: null })).toEqual({
       state: 'off',
       reason: 'no store write key and no database are configured',
     });
@@ -83,8 +83,8 @@ describe('decideRefundSetup', () => {
 
   it('broken database settings stop the server, with or without a write key', () => {
     const broken = { ok: false as const, problems: ['DB_HOST: required'] };
-    expect(decideRefundSetup(WRITE_KEYS, broken)).toEqual({ state: 'broken', problems: ['DB_HOST: required'] });
-    expect(decideRefundSetup(null, broken)).toEqual({ state: 'broken', problems: ['DB_HOST: required'] });
+    expect(decideActionSetup(WRITE_KEYS, broken)).toEqual({ state: 'broken', problems: ['DB_HOST: required'] });
+    expect(decideActionSetup(null, broken)).toEqual({ state: 'broken', problems: ['DB_HOST: required'] });
   });
 });
 
