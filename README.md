@@ -312,6 +312,8 @@ Read tools never touch the database. The action tools do, and they fail closed i
 
 Design, decisions and known limits: [docs/database.md](docs/database.md).
 
+Personal data, retention and the terms a merchant accepts: [docs/data-protection.md](docs/data-protection.md).
+
 ## Requirements
 
 - Node.js 22.12 or later (developed and tested on Node 24)
@@ -466,6 +468,7 @@ src/
 config/policy.json    refund and cancel rules + store settings (versioned)
 migrations/           plain SQL, forward-only, checksummed
 docs/database.md      database design, decisions, known limits
+docs/data-protection.md  personal data, retention, merchant terms
 test/                 Vitest unit tests + opt-in database integration tests
 .github/workflows/    CI: typecheck, tests and build on every push
 ```
