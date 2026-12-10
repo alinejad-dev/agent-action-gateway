@@ -25,7 +25,10 @@
     "requests:reconcile": "tsx src/scripts/reconcile.ts",
     "woo-write-key:status": "tsx src/scripts/set-woo-write-key.ts status",
     "woo-write-key:set": "tsx src/scripts/set-woo-write-key.ts set",
-    "woo:selftest": "tsx src/scripts/selftest-woo.ts"
+    "woo:selftest": "tsx src/scripts/selftest-woo.ts",
+    "shopify-keys:status": "tsx src/scripts/set-shopify-keys.ts status",
+    "shopify-keys:set-read": "tsx src/scripts/set-shopify-keys.ts set-read",
+    "shopify-keys:set-write": "tsx src/scripts/set-shopify-keys.ts set-write"
   },
   "author": "Ali Nejad",
   "license": "MIT",
