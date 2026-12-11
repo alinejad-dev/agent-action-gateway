@@ -3,8 +3,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
 import type { DbSettings } from '../src/db/dbSettings.js';
-import { DEFAULT_POLICY_PATH, loadPolicy } from '../src/policy/policyFile.js';
+import { DEFAULT_POLICY_PATH, loadPlatformPolicy, loadPolicy } from '../src/policy/policyFile.js';
 import { createRuntime, decideActionSetup, startRuntime, type RuntimeOptions } from '../src/runtime.js';
+import type { StoreAdapter } from '../src/store/adapter.js';
+import type { StoreAdapterOptions, StoreAdapterResult } from '../src/store/factory.js';
+import type { WooKeyPair } from '../src/woo/keys.js';
 import type { FetchLike } from '../src/woo/request.js';
 
 // No .env, no database, no store: createRuntime builds the pool but never connects,
@@ -34,14 +37,16 @@ const SETTINGS: DbSettings = {
   ca: PEM,
 };
 
-function options(overrides: Partial<RuntimeOptions> = {}): RuntimeOptions {
+type Overrides = Partial<Omit<RuntimeOptions, 'store'>> & { writeKeys?: WooKeyPair | null };
+
+/** WooCommerce options; writeKeys changes only the store's write key. */
+function options(overrides: Overrides = {}): RuntimeOptions {
+  const { writeKeys = WRITE_KEYS, ...rest } = overrides;
   return {
-    baseUrl: 'http://localhost:8080',
-    readKeys: READ_KEYS,
-    writeKeys: WRITE_KEYS,
+    store: { platform: 'woocommerce', baseUrl: 'http://localhost:8080', readKeys: READ_KEYS, writeKeys },
     env: DB_ENV,
     readTextFile: () => PEM,
-    ...overrides,
+    ...rest,
   };
 }
 
@@ -53,29 +58,28 @@ function policyFile(text: string): string {
 
 describe('decideActionSetup', () => {
   it('enabled only with the write key AND the database', () => {
-    expect(decideActionSetup(WRITE_KEYS, { ok: true, settings: SETTINGS })).toEqual({
+    expect(decideActionSetup(true, { ok: true, settings: SETTINGS })).toEqual({
       state: 'enabled',
-      writeKeys: WRITE_KEYS,
       settings: SETTINGS,
     });
   });
 
   it('off without the write key', () => {
-    expect(decideActionSetup(null, { ok: true, settings: SETTINGS })).toEqual({
+    expect(decideActionSetup(false, { ok: true, settings: SETTINGS })).toEqual({
       state: 'off',
       reason: 'no store write key is configured',
     });
   });
 
   it('off without the database', () => {
-    expect(decideActionSetup(WRITE_KEYS, { ok: true, settings: null })).toEqual({
+    expect(decideActionSetup(true, { ok: true, settings: null })).toEqual({
       state: 'off',
       reason: 'no database is configured',
     });
   });
 
   it('off without both', () => {
-    expect(decideActionSetup(null, { ok: true, settings: null })).toEqual({
+    expect(decideActionSetup(false, { ok: true, settings: null })).toEqual({
       state: 'off',
       reason: 'no store write key and no database are configured',
     });
@@ -83,8 +87,8 @@ describe('decideActionSetup', () => {
 
   it('broken database settings stop the server, with or without a write key', () => {
     const broken = { ok: false as const, problems: ['DB_HOST: required'] };
-    expect(decideActionSetup(WRITE_KEYS, broken)).toEqual({ state: 'broken', problems: ['DB_HOST: required'] });
-    expect(decideActionSetup(null, broken)).toEqual({ state: 'broken', problems: ['DB_HOST: required'] });
+    expect(decideActionSetup(true, broken)).toEqual({ state: 'broken', problems: ['DB_HOST: required'] });
+    expect(decideActionSetup(false, broken)).toEqual({ state: 'broken', problems: ['DB_HOST: required'] });
   });
 });
 
@@ -190,7 +194,7 @@ describe('createRuntime', () => {
     const fetchImpl: FetchLike = async () => new Response('{}', { status: 404 });
     const result = createRuntime(options({ writeKeys: null, fetchImpl }));
     if (!result.ok) throw new Error('expected a runtime');
-    expect(result.runtime.read.fetchImpl).toBe(fetchImpl);
+    expect(result.runtime.read?.fetchImpl).toBe(fetchImpl);
   });
 
   it('off: no pool, read-only notice, the policy is still loaded', async () => {
@@ -291,5 +295,178 @@ describe('startRuntime', () => {
     for (const secret of [READ_KEYS.key, READ_KEYS.secret, WRITE_KEYS.key, WRITE_KEYS.secret]) {
       expect(printed()).not.toContain(secret);
     }
+  });
+});
+
+const SHOP_READ = { clientId: 'a'.repeat(32), clientSecret: 'shpss_read_secret_never_printed' };
+const SHOP_WRITE = { clientId: 'b'.repeat(32), clientSecret: 'shpss_write_secret_never_printed' };
+const FAKE_ADAPTER = { platform: 'shopify' } as unknown as StoreAdapter;
+
+/** Shopify options with a fake adapter factory that records what it was given. */
+function shopify(overrides: Partial<RuntimeOptions> & { write?: boolean } = {}) {
+  const { write = true, ...rest } = overrides;
+  const seen: StoreAdapterOptions[] = [];
+  const createAdapter = (given: StoreAdapterOptions): StoreAdapterResult => {
+    seen.push(given);
+    return { ok: true, adapter: FAKE_ADAPTER };
+  };
+  const options: RuntimeOptions = {
+    store: {
+      platform: 'shopify',
+      credentials: { shop: 'lumio-gateway-demo', read: SHOP_READ, write: write ? SHOP_WRITE : null },
+    },
+    env: DB_ENV,
+    readTextFile: () => PEM,
+    createAdapter,
+    ...rest,
+  };
+  return { options, seen };
+}
+
+describe('createRuntime on Shopify', () => {
+  it('the real factory stops the server until the Shopify adapter exists, also with the tools off', () => {
+    for (const write of [true, false]) {
+      const { createAdapter: _ignored, ...options } = shopify({ write }).options;
+      expect(createRuntime({ ...options, env: write ? DB_ENV : {} })).toEqual({
+        ok: false,
+        header: 'Invalid store configuration. Check your .env file:',
+        problems: ['STORE_PLATFORM: the Shopify adapter is not built yet (in development)'],
+      });
+    }
+  });
+
+  it('enabled: request_refund on with the Shopify policy file, cancel_order off, no read tools', async () => {
+    const { options, seen } = shopify();
+    const result = createRuntime(options);
+    if (!result.ok || result.runtime.refund === null) throw new Error('expected the refund tool to be on');
+    const { runtime } = result;
+    const { refund } = result.runtime;
+    expect(runtime.notice).toBe(
+      'request_refund is on (store lumio-shopify, database db.example.test); ' +
+        'cancel_order is off: not supported on shopify',
+    );
+    expect(runtime.read).toBeNull();
+    expect(runtime.cancel).toBeNull();
+    expect(refund.storeId).toBe('lumio-shopify');
+    expect(refund.adapter).toBe(FAKE_ADAPTER);
+    const shopifyPolicy = loadPlatformPolicy('shopify');
+    expect(refund.policy).toEqual(shopifyPolicy.policy.refund);
+    expect(runtime.policy).toEqual(shopifyPolicy.policy);
+    expect(seen).toEqual([
+      {
+        platform: 'shopify',
+        credentials: { shop: 'lumio-gateway-demo', read: SHOP_READ, write: SHOP_WRITE },
+        store: { platform: 'shopify', storeId: 'lumio-shopify' },
+      },
+    ]);
+    await runtime.close();
+  });
+
+  it('off without the write app: says so, and that cancel_order is not supported', () => {
+    const result = createRuntime(shopify({ write: false }).options);
+    if (!result.ok) throw new Error('expected a runtime');
+    expect(result.runtime.notice).toBe(
+      'request_refund is off: no Shopify write app is configured; cancel_order is not supported on shopify',
+    );
+    expect(result.runtime.refund).toBeNull();
+    expect(result.runtime.cancel).toBeNull();
+    expect(result.runtime.read).toBeNull();
+  });
+
+  it('off without the write app and the database', () => {
+    const result = createRuntime(shopify({ write: false, env: {} }).options);
+    if (!result.ok) throw new Error('expected a runtime');
+    expect(result.runtime.notice).toBe(
+      'request_refund is off: no Shopify write app and no database are configured; ' +
+        'cancel_order is not supported on shopify',
+    );
+  });
+
+  it('a broken Shopify policy file names config/policy.shopify.json', () => {
+    const result = createRuntime(shopify({ policyPath: policyFile('{ not json') }).options);
+    expect(result).toEqual({
+      ok: false,
+      header: 'Invalid policy file (config/policy.shopify.json):',
+      problems: ['the file is not valid JSON'],
+    });
+  });
+
+  it('the WooCommerce policy file is refused on Shopify', () => {
+    const result = createRuntime(shopify({ policyPath: DEFAULT_POLICY_PATH }).options);
+    expect(result.ok).toBe(false);
+  });
+
+  it('startRuntime: only request_refund, with the transport as actor', async () => {
+    const stderr = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const started = startRuntime(shopify().options, 'stdio');
+      expect(started.readTool).toBeNull();
+      expect(started.cancelTool).toBeNull();
+      expect(started.refundTool?.actor).toBe('stdio');
+      expect(started.refundTool?.flow.storeId).toBe('lumio-shopify');
+      await started.close();
+    } finally {
+      stderr.mockRestore();
+    }
+  });
+});
+
+describe('createRuntime: the adapter comes from the factory', () => {
+  function recordingFactory(result?: StoreAdapterResult) {
+    const seen: StoreAdapterOptions[] = [];
+    const createAdapter = (given: StoreAdapterOptions): StoreAdapterResult => {
+      seen.push(given);
+      return result ?? { ok: true, adapter: FAKE_ADAPTER };
+    };
+    return { seen, createAdapter };
+  }
+
+  it('woocommerce: the write key and the store settings from the policy file', async () => {
+    const factory = recordingFactory();
+    const result = createRuntime(options({ createAdapter: factory.createAdapter }));
+    if (!result.ok || result.runtime.refund === null || result.runtime.cancel === null) {
+      throw new Error('expected both action tools on');
+    }
+    expect(factory.seen).toEqual([
+      {
+        platform: 'woocommerce',
+        baseUrl: 'http://localhost:8080',
+        readKeys: READ_KEYS,
+        writeKeys: WRITE_KEYS,
+        store: loadPolicy().store,
+      },
+    ]);
+    expect(result.runtime.refund.adapter).toBe(FAKE_ADAPTER);
+    expect(result.runtime.cancel.adapter).toBe(FAKE_ADAPTER);
+    await result.runtime.close();
+  });
+
+  it('a factory that refuses stops the server with its problem', () => {
+    const factory = recordingFactory({ ok: false, problem: 'not possible' });
+    expect(createRuntime(options({ createAdapter: factory.createAdapter }))).toEqual({
+      ok: false,
+      header: 'Invalid store configuration. Check your .env file:',
+      problems: ['not possible'],
+    });
+  });
+
+  it('broken database settings are reported before the store', () => {
+    const factory = recordingFactory({ ok: false, problem: 'not possible' });
+    const result = createRuntime(options({ createAdapter: factory.createAdapter, env: { DB_HOST: 'x' } }));
+    expect(result.ok === false && result.header).toBe('Invalid database configuration. Check your .env file:');
+    expect(factory.seen).toEqual([]);
+  });
+});
+
+describe('decideActionSetup names what gives write access', () => {
+  it('Shopify write app', () => {
+    expect(decideActionSetup(false, { ok: true, settings: SETTINGS }, 'Shopify write app')).toEqual({
+      state: 'off',
+      reason: 'no Shopify write app is configured',
+    });
+    expect(decideActionSetup(false, { ok: true, settings: null }, 'Shopify write app')).toEqual({
+      state: 'off',
+      reason: 'no Shopify write app and no database are configured',
+    });
   });
 });

@@ -1,5 +1,5 @@
 import { serveStdio } from '@modelcontextprotocol/server/stdio';
-import { config, runtimeOptions } from './config.js';
+import { runtimeOptions, storeLabel } from './config.js';
 import { startRuntime } from './runtime.js';
 import { createServer } from './server.js';
 
@@ -11,4 +11,4 @@ const { readTool, refundTool, cancelTool } = startRuntime(runtimeOptions, 'stdio
 // do not keep it alive (allowExitOnIdle in poolOptions), and a request in flight still finishes.
 void serveStdio(() => createServer(readTool, refundTool, cancelTool));
 console.error('agent-action-gateway MCP server running on stdio');
-console.error(`WooCommerce store: ${config.WOO_BASE_URL}`);
+console.error(storeLabel);

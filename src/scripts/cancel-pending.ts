@@ -1,7 +1,8 @@
 import { createInterface } from 'node:readline/promises';
+import { storePlatform } from '../config.js';
 import { pool } from '../db/pool.js';
 import { cancelPendingRefund, listPendingRefunds } from '../db/refundRequests.js';
-import { loadPolicy } from '../policy/policyFile.js';
+import { loadPlatformPolicy } from '../policy/policyFile.js';
 import { formatCents } from '../woo/money.js';
 
 // Cancels this store's refund requests that wait for a person (status pending_approval), after "yes".
@@ -19,7 +20,7 @@ async function ask(question: string): Promise<string> {
 }
 
 async function main(): Promise<number> {
-  const { storeId } = loadPolicy().store;
+  const { storeId } = loadPlatformPolicy(storePlatform).policy.store;
   const pending = await listPendingRefunds(pool, storeId);
   if (pending.length === 0) {
     console.log(`No refund requests waiting for approval in store ${storeId}. Nothing to do.`);

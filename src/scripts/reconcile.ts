@@ -1,12 +1,12 @@
 import { createInterface } from 'node:readline/promises';
 import { planCancelReconcile, readCancelStoreView } from '../actions/reconcileCancel.js';
 import { planReconcile, SAFE_DELAY_SECONDS, type ReconcilePlan } from '../actions/reconcileRefund.js';
-import { config } from '../config.js';
+import { storeConnection, storePlatform } from '../config.js';
 import { listCancelReconcileCandidates, recordCancelStep } from '../db/cancelRequests.js';
 import { pool } from '../db/pool.js';
 import { listReconcileCandidates, RECONCILE_ACTOR, recordStep } from '../db/refundRequests.js';
-import { loadPolicy } from '../policy/policyFile.js';
-import { createWooAdapter } from '../woo/adapter.js';
+import { loadPlatformPolicy } from '../policy/policyFile.js';
+import { createStoreAdapter, storeAdapterOptions } from '../store/factory.js';
 import { formatCents } from '../woo/money.js';
 
 // Finishes this store's refund and cancel requests that never got a clear store answer, after "yes":
@@ -37,11 +37,14 @@ type Apply = Extract<ReconcilePlan, { kind: 'apply' }>;
 type Planned = { id: string; orderId: string; plan: ReconcilePlan; save: (plan: Apply) => Promise<unknown> };
 
 async function main(): Promise<number> {
-  const { store, cancel } = loadPolicy();
+  const loaded = loadPlatformPolicy(storePlatform);
+  const { store, cancel } = loaded.policy;
   const minutes = SAFE_DELAY_SECONDS / 60;
   const options = { storeId: store.storeId, minAgeSeconds: SAFE_DELAY_SECONDS };
   const refunds = await listReconcileCandidates(pool, options);
-  const cancels = await listCancelReconcileCandidates(pool, options);
+  // No cancel rules (Shopify): cancel_order never runs there, so there are no cancel requests to settle.
+  const cancels =
+    cancel === null ? { candidates: [], recent: 0 } : await listCancelReconcileCandidates(pool, options);
   const recent = refunds.recent + cancels.recent;
   const recentNote =
     recent === 0 ? '' : `${recent} newer open request(s) left alone: they may still be running.`;
@@ -53,13 +56,13 @@ async function main(): Promise<number> {
     return 0;
   }
 
-  const adapter = createWooAdapter({
-    baseUrl: config.WOO_BASE_URL,
-    readKeys: { key: config.WOO_CONSUMER_KEY, secret: config.WOO_CONSUMER_SECRET },
-    writeKeys: null, // read-only on purpose: reconciliation never asks the store for anything new
-    deliveredMetaKey: store.deliveredMetaKey,
-    refundFlags: { apiRefund: store.apiRefund, apiRestock: store.apiRestock }, // not used: no write key
-  });
+  // Read-only on purpose (no write key, no write app): reconciliation never asks the store for anything new.
+  const built = createStoreAdapter(storeAdapterOptions(storeConnection, loaded, { readOnly: true }));
+  if (!built.ok) {
+    console.error(`reconcile failed: ${built.problem}`);
+    return 1;
+  }
+  const { adapter } = built;
 
   console.log(
     `Open refund and cancel requests older than ${minutes} minutes in store ${store.storeId}, checked in the store:`,
@@ -90,7 +93,7 @@ async function main(): Promise<number> {
   for (const candidate of cancels.candidates) {
     const was = candidate.decision === null ? `${candidate.status}, no decision` : candidate.status;
     const view = await readCancelStoreView(adapter, candidate.orderId);
-    const plan = planCancelReconcile(candidate, view, cancel.cancellableStatuses);
+    const plan = planCancelReconcile(candidate, view, cancel?.cancellableStatuses ?? []);
     const seen = view.outcome === 'order' ? `store: ${view.status}` : `store: ${view.outcome}`;
     console.log(`  cancel ${candidate.id}  order ${candidate.orderId}  ${seen}  ${was} -> ${describePlan(plan)}`);
     planned.push({

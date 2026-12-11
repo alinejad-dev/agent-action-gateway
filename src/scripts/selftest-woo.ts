@@ -4,7 +4,7 @@
 // allowed to write. Nothing in the store is changed: the only write request targets an order id
 // that does not exist, and it is not sent unless the store confirms that the id is missing.
 // Prints PASS/FAIL lines without any secret. Exit code 1 when a check fails.
-import { config, wooWriteKeys } from '../config.js';
+import { requireWoo } from '../config.js';
 import {
   judgeMissingOrder,
   judgeRead,
@@ -15,6 +15,8 @@ import {
 } from '../woo/keyProbe.js';
 import type { WooKeyPair } from '../woo/keys.js';
 import { storeRequest } from '../woo/request.js';
+
+const { config, writeKeys: wooWriteKeys } = requireWoo('woo:selftest');
 
 // 12 digits: far above any id a store will reach. A second safety: the write probe is only
 // sent after the store answered "not found" for this id.

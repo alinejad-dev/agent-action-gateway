@@ -10,7 +10,12 @@ import {
   POLICY_FILES,
   PolicyFileError,
 } from '../src/policy/policyFile.js';
-import { createStoreAdapter, type StoreAdapterOptions } from '../src/store/factory.js';
+import {
+  createStoreAdapter,
+  storeAdapterOptions,
+  type StoreAdapterOptions,
+  type StoreConnection,
+} from '../src/store/factory.js';
 import { resolveStorePlatform } from '../src/store/platform.js';
 import type { FetchLike } from '../src/woo/request.js';
 
@@ -279,5 +284,63 @@ describe('createStoreAdapter', () => {
       problem: 'STORE_PLATFORM: the Shopify adapter is not built yet (in development)',
     });
     expect(fake.urls).toEqual([]);
+  });
+});
+
+describe('storeAdapterOptions', () => {
+  const READ_KEYS = { key: 'ck_read_key', secret: 'cs_read_secret' };
+  const WRITE_KEYS = { key: 'ck_write_key', secret: 'cs_write_secret' };
+  const SHOP_READ = { clientId: 'a'.repeat(32), clientSecret: 'shpss_read' };
+  const SHOP_WRITE = { clientId: 'b'.repeat(32), clientSecret: 'shpss_write' };
+  const WOO: StoreConnection = {
+    platform: 'woocommerce',
+    baseUrl: 'http://localhost:8080',
+    readKeys: READ_KEYS,
+    writeKeys: WRITE_KEYS,
+  };
+  const SHOPIFY: StoreConnection = {
+    platform: 'shopify',
+    credentials: { shop: 'lumio-gateway-demo', read: SHOP_READ, write: SHOP_WRITE },
+  };
+  const wooPolicy = loadPlatformPolicy('woocommerce');
+  const shopifyPolicy = loadPlatformPolicy('shopify');
+
+  it('woocommerce: the keys and the store settings of the policy file', () => {
+    expect(storeAdapterOptions(WOO, wooPolicy, { readOnly: false })).toEqual({
+      platform: 'woocommerce',
+      baseUrl: 'http://localhost:8080',
+      readKeys: READ_KEYS,
+      writeKeys: WRITE_KEYS,
+      store: loadPolicy().store,
+    });
+  });
+
+  it('woocommerce read-only: no write key', () => {
+    expect(storeAdapterOptions(WOO, wooPolicy, { readOnly: true })).toMatchObject({ writeKeys: null });
+  });
+
+  it('shopify: the shop, both apps and the store settings of the policy file', () => {
+    expect(storeAdapterOptions(SHOPIFY, shopifyPolicy, { readOnly: false })).toEqual({
+      platform: 'shopify',
+      credentials: { shop: 'lumio-gateway-demo', read: SHOP_READ, write: SHOP_WRITE },
+      store: { platform: 'shopify', storeId: 'lumio-shopify' },
+    });
+  });
+
+  it('shopify read-only: no write app, the read app stays', () => {
+    expect(storeAdapterOptions(SHOPIFY, shopifyPolicy, { readOnly: true })).toMatchObject({
+      credentials: { shop: 'lumio-gateway-demo', read: SHOP_READ, write: null },
+    });
+  });
+
+  it('passes the test fetch on', () => {
+    const fetchImpl: FetchLike = async () => new Response('{}');
+    expect(storeAdapterOptions(WOO, wooPolicy, { readOnly: true, fetchImpl }).fetchImpl).toBe(fetchImpl);
+    expect(storeAdapterOptions(SHOPIFY, shopifyPolicy, { readOnly: true, fetchImpl }).fetchImpl).toBe(fetchImpl);
+  });
+
+  it('a policy of the other platform is our bug: it throws', () => {
+    expect(() => storeAdapterOptions(WOO, shopifyPolicy, { readOnly: true })).toThrow('another platform');
+    expect(() => storeAdapterOptions(SHOPIFY, wooPolicy, { readOnly: true })).toThrow('another platform');
   });
 });

@@ -1,4 +1,4 @@
-// Loads .env and validates the WooCommerce settings first (shared with stdio).
+// Loads .env and validates STORE_PLATFORM and that platform's store settings first (shared with stdio).
 import '../config.js';
 import { resolveDbSettings, type DbSettings } from './dbSettings.js';
 
