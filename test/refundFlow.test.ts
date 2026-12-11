@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
 import { runRefund, type RefundFlowDeps } from '../src/actions/refundFlow.js';
-import { KEY_REUSED_ANSWER, REFUND_PENDING_ANSWER } from '../src/actions/refundAnswer.js';
+import { KEY_REUSED_ANSWER, REFUND_PENDING_ANSWER, STORE_UNAVAILABLE_MESSAGE } from '../src/actions/refundAnswer.js';
 import { refundRequestHash, type RefundInput } from '../src/actions/refundInput.js';
 import type { RequestsDb } from '../src/db/refundRequests.js';
 import { loadPolicy } from '../src/policy/policyFile.js';
@@ -270,6 +270,22 @@ describe('runRefund: AUTO_APPROVE', () => {
       null]);
     expect(t.queries[7]?.params).toEqual([ID, 'execution', 'request_refund', 'rejected:STORE_REFUSED', null, '{}']);
     expect(answer).toMatchObject({ ok: true, data: { status: 'failed', reason_code: 'STORE_REFUSED' } });
+    expect(logged()).toEqual([]);
+  });
+
+  it('a read before the write failed (Shopify: the sale): failed STORE_UNAVAILABLE, try later', async () => {
+    const t = setup(
+      [{ rows: [dbRow()] }, ...step(dbRow({ ...AUTO })), ...step(dbRow({ status: 'failed', decision: 'AUTO_APPROVE',
+        reason_code: 'STORE_UNAVAILABLE' }))],
+      order(),
+      { outcome: 'rejected', reason: 'STORE_UNAVAILABLE' },
+    );
+    const answer = await runRefund(t.deps, input(), 'stdio');
+    expect(t.queries[6]?.params).toEqual([ID, 'in_progress', 'failed', 'AUTO_APPROVE', 'STORE_UNAVAILABLE', VERSION,
+      null]);
+    expect(t.queries[7]?.params).toEqual([ID, 'execution', 'request_refund', 'rejected:STORE_UNAVAILABLE', null,
+      '{}']);
+    expect(answer).toEqual({ ok: false, code: 'STORE_UNAVAILABLE', message: STORE_UNAVAILABLE_MESSAGE });
     expect(logged()).toEqual([]);
   });
 

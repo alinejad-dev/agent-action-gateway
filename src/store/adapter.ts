@@ -1,5 +1,5 @@
 // The platform-neutral view of a store that the policy and the action tools use.
-// WooCommerce implements it now; a Shopify adapter (Phase 2.5) will return the same shapes.
+// WooCommerce (src/woo/adapter.ts) and Shopify (src/shopify/adapter.ts) return the same shapes.
 // Methods are added only when they are implemented.
 import type { StorePlatform } from './platform.js';
 
@@ -39,7 +39,9 @@ export type ActionRejection =
   | 'AUTH'
   | 'ORDER_NOT_FOUND'
   | 'STORE_REFUSED'
-  | 'INVALID_REQUEST';
+  | 'INVALID_REQUEST'
+  // A read needed before the write failed (Shopify: the sale to refund against). Nothing was sent.
+  | 'STORE_UNAVAILABLE';
 
 export type RefundResult =
   | { outcome: 'created'; storeRefundId: string; amountCents: number }
