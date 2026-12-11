@@ -1,6 +1,6 @@
 // Rules for the two Shopify Dev Dashboard apps (client credentials grant). Pure functions (no .env,
 // no network), unit-tested. Messages name the variable and the rule, never a value (secrets).
-// Not used by the server yet (Phase 2.5): only by src/scripts/set-shopify-keys.ts.
+// Used by src/config.ts (STORE_PLATFORM=shopify) and src/scripts/set-shopify-keys.ts.
 
 export type ShopifyApp = 'read' | 'write';
 export type ShopifyClient = { clientId: string; clientSecret: string };
