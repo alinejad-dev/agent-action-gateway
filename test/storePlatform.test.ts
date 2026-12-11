@@ -271,19 +271,105 @@ describe('createStoreAdapter', () => {
     expect(fake.urls).toEqual([]);
   });
 
-  it('shopify: refused until the Shopify adapter exists, without any request', () => {
-    const fake = recording({});
-    const result = createStoreAdapter({
-      platform: 'shopify',
-      credentials: { shop: 'lumio-gateway-demo', read: null, write: null },
-      store: { platform: 'shopify', storeId: 'lumio-shopify' },
-      fetchImpl: fake.fetchImpl,
+  describe('shopify', () => {
+    const SHOP_READ = { clientId: 'a'.repeat(32), clientSecret: 'shpss_read_secret_value' };
+    const SHOP_WRITE = { clientId: 'b'.repeat(32), clientSecret: 'shpss_write_secret_value' };
+    const ORDER_ID = '19125480423660';
+    const money = (amount: string) => ({ shopMoney: { amount, currencyCode: 'USD' } });
+
+    /** A fake Shopify: tokens name their app; an order delivered late on 2026-12-10 (UTC). */
+    function fakeShopify() {
+      const seen: string[] = [];
+      const fetchImpl: FetchLike = async (url, init) => {
+        if (url.pathname === '/admin/oauth/access_token') {
+          const clientId = new URLSearchParams(String(init.body)).get('client_id');
+          const app = clientId === SHOP_WRITE.clientId ? 'write' : 'read';
+          seen.push(`token:${app}`);
+          return new Response(JSON.stringify({ access_token: `shpat_${app}_token_0001`, expires_in: 86399 }));
+        }
+        const token = (init.headers as Record<string, string>)['X-Shopify-Access-Token'];
+        seen.push(`graphql:${String(token)}`);
+        const order = {
+          legacyResourceId: ORDER_ID,
+          cancelledAt: null,
+          displayFinancialStatus: 'PAID',
+          displayFulfillmentStatus: 'FULFILLED',
+          currencyCode: 'USD',
+          presentmentCurrencyCode: 'USD',
+          totalPriceSet: money('18.0'),
+          totalRefundedSet: money('0.0'),
+          fulfillments: [{ status: 'SUCCESS', deliveredAt: '2026-12-10T22:30:00Z' }],
+        };
+        return new Response(JSON.stringify({ data: { order } }));
+      };
+      return { fetchImpl, seen };
+    }
+
+    function shopifyOptions(
+      fetchImpl: FetchLike,
+      overrides: Partial<Extract<StoreAdapterOptions, { platform: 'shopify' }>> = {},
+    ): StoreAdapterOptions {
+      return {
+        platform: 'shopify',
+        credentials: { shop: 'lumio-gateway-demo', read: SHOP_READ, write: SHOP_WRITE },
+        store: { platform: 'shopify', storeId: 'lumio-shopify' },
+        timeZone: 'UTC',
+        fetchImpl,
+        ...overrides,
+      };
+    }
+
+    it('builds the Shopify adapter without sending anything', () => {
+      const fake = fakeShopify();
+      const result = createStoreAdapter(shopifyOptions(fake.fetchImpl));
+      if (!result.ok) throw new Error('expected an adapter');
+      expect(result.adapter.platform).toBe('shopify');
+      expect(fake.seen).toEqual([]);
     });
-    expect(result).toEqual({
-      ok: false,
-      problem: 'STORE_PLATFORM: the Shopify adapter is not built yet (in development)',
+
+    it('reads with the read app and counts the delivery date in the given time zone', async () => {
+      const fake = fakeShopify();
+      const utc = createStoreAdapter(shopifyOptions(fake.fetchImpl));
+      const istanbul = createStoreAdapter(shopifyOptions(fake.fetchImpl, { timeZone: 'Europe/Istanbul' }));
+      if (!utc.ok || !istanbul.ok) throw new Error('expected adapters');
+      expect((await utc.adapter.getOrder(ORDER_ID)).deliveredOn).toBe('2026-12-10');
+      expect((await istanbul.adapter.getOrder(ORDER_ID)).deliveredOn).toBe('2026-12-11');
+      expect(fake.seen).toEqual([
+        'token:read',
+        'graphql:shpat_read_token_0001',
+        'token:read', // each adapter has its own token sources
+        'graphql:shpat_read_token_0001',
+      ]);
     });
-    expect(fake.urls).toEqual([]);
+
+    it('one token request per app for the life of the adapter', async () => {
+      const fake = fakeShopify();
+      const result = createStoreAdapter(shopifyOptions(fake.fetchImpl));
+      if (!result.ok) throw new Error('expected an adapter');
+      await result.adapter.getOrder(ORDER_ID);
+      await result.adapter.getOrder(ORDER_ID);
+      expect(fake.seen.filter((s) => s.startsWith('token:'))).toEqual(['token:read']);
+    });
+
+    it('without the write app every refund is refused without any request', async () => {
+      const fake = fakeShopify();
+      const credentials = { shop: 'lumio-gateway-demo', read: SHOP_READ, write: null };
+      const result = createStoreAdapter(shopifyOptions(fake.fetchImpl, { credentials }));
+      if (!result.ok) throw new Error('expected an adapter');
+      const refund = { orderId: ORDER_ID, amountCents: 1800, requestId: REQUEST_ID };
+      expect(await result.adapter.createRefund(refund)).toEqual({ outcome: 'rejected', reason: 'WRITE_KEY_MISSING' });
+      expect(fake.seen).toEqual([]);
+    });
+
+    it('without the read app: refused with a problem that names the variables, nothing sent', () => {
+      const fake = fakeShopify();
+      const credentials = { shop: 'lumio-gateway-demo', read: null, write: SHOP_WRITE };
+      expect(createStoreAdapter(shopifyOptions(fake.fetchImpl, { credentials }))).toEqual({
+        ok: false,
+        problem: 'SHOPIFY_READ_CLIENT_ID and SHOPIFY_READ_CLIENT_SECRET: the read app is required',
+      });
+      expect(fake.seen).toEqual([]);
+    });
   });
 });
 
@@ -324,7 +410,17 @@ describe('storeAdapterOptions', () => {
       platform: 'shopify',
       credentials: { shop: 'lumio-gateway-demo', read: SHOP_READ, write: SHOP_WRITE },
       store: { platform: 'shopify', storeId: 'lumio-shopify' },
+      timeZone: 'UTC',
     });
+  });
+
+  it('shopify: the time zone comes from the refund rules of the policy file', () => {
+    if (shopifyPolicy.platform !== 'shopify') throw new Error('expected the Shopify policy');
+    const istanbul = {
+      platform: 'shopify' as const,
+      policy: { ...shopifyPolicy.policy, refund: { ...shopifyPolicy.policy.refund, timeZone: 'Europe/Istanbul' } },
+    };
+    expect(storeAdapterOptions(SHOPIFY, istanbul, { readOnly: true })).toMatchObject({ timeZone: 'Europe/Istanbul' });
   });
 
   it('shopify read-only: no write app, the read app stays', () => {

@@ -324,15 +324,21 @@ function shopify(overrides: Partial<RuntimeOptions> & { write?: boolean } = {}) 
 }
 
 describe('createRuntime on Shopify', () => {
-  it('the real factory stops the server until the Shopify adapter exists, also with the tools off', () => {
+  it('the real factory builds the Shopify adapter; nothing is sent to Shopify at start-up', async () => {
+    const sent: URL[] = [];
+    const fetchImpl: FetchLike = async (url) => {
+      sent.push(url);
+      return new Response('{}');
+    };
     for (const write of [true, false]) {
       const { createAdapter: _ignored, ...options } = shopify({ write }).options;
-      expect(createRuntime({ ...options, env: write ? DB_ENV : {} })).toEqual({
-        ok: false,
-        header: 'Invalid store configuration. Check your .env file:',
-        problems: ['STORE_PLATFORM: the Shopify adapter is not built yet (in development)'],
-      });
+      const result = createRuntime({ ...options, fetchImpl });
+      if (!result.ok) throw new Error('expected a runtime');
+      const tool = result.runtime.refund;
+      expect(tool === null ? null : tool.adapter.platform).toBe(write ? 'shopify' : null);
+      await result.runtime.close();
     }
+    expect(sent).toEqual([]);
   });
 
   it('enabled: request_refund on with the Shopify policy file, cancel_order off, no read tools', async () => {
@@ -357,6 +363,7 @@ describe('createRuntime on Shopify', () => {
         platform: 'shopify',
         credentials: { shop: 'lumio-gateway-demo', read: SHOP_READ, write: SHOP_WRITE },
         store: { platform: 'shopify', storeId: 'lumio-shopify' },
+        timeZone: 'UTC',
       },
     ]);
     await runtime.close();
