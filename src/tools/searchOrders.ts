@@ -1,9 +1,10 @@
 import type { McpServer } from '@modelcontextprotocol/server';
 import * as z from 'zod/v4';
+import type { WooReader } from '../woo/client.js';
 import { searchOrders } from '../woo/orders.js';
 import { failFromError, ok } from './envelope.js';
 
-export function registerSearchOrdersTool(server: McpServer): void {
+export function registerSearchOrdersTool(server: McpServer, reader: WooReader): void {
   server.registerTool(
     'search_orders',
     {
@@ -23,7 +24,7 @@ export function registerSearchOrdersTool(server: McpServer): void {
     },
     async ({ query }) => {
       try {
-        const orders = await searchOrders(query);
+        const orders = await searchOrders(reader, query);
         return ok({ count: orders.length, orders });
       } catch (error) {
         return failFromError(error);

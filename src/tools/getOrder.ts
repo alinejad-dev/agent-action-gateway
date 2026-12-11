@@ -1,10 +1,11 @@
 import type { McpServer } from '@modelcontextprotocol/server';
 import * as z from 'zod/v4';
 import { MAX_ORDER_ID } from '../store/orderId.js';
+import type { WooReader } from '../woo/client.js';
 import { getOrder } from '../woo/orders.js';
 import { failFromError, ok } from './envelope.js';
 
-export function registerGetOrderTool(server: McpServer): void {
+export function registerGetOrderTool(server: McpServer, reader: WooReader): void {
   server.registerTool(
     'get_order',
     {
@@ -24,7 +25,7 @@ export function registerGetOrderTool(server: McpServer): void {
     },
     async ({ order_id }) => {
       try {
-        return ok(await getOrder(order_id));
+        return ok(await getOrder(reader, order_id));
       } catch (error) {
         return failFromError(error);
       }

@@ -9,6 +9,7 @@ import { DEFAULT_POLICY_PATH, loadPolicy, PolicyFileError, type LoadedPolicy } f
 import type { CancelToolDeps } from './tools/cancelOrder.js';
 import type { RefundToolDeps } from './tools/requestRefund.js';
 import { createWooAdapter } from './woo/adapter.js';
+import type { WooReader } from './woo/client.js';
 import type { WooKeyPair } from './woo/keys.js';
 import type { FetchLike } from './woo/request.js';
 
@@ -47,6 +48,8 @@ export type RuntimeOptions = Readonly<{
 
 export type Runtime = Readonly<{
   policy: LoadedPolicy;
+  /** Where get_order and search_orders read from (read-only key). */
+  read: WooReader;
   /** The flow's dependencies without the actor, or null when the action tools are off. */
   refund: RefundFlowDeps | null;
   /** Same rule as refund: both are on or both are off. They share the pool and the adapter. */
@@ -71,6 +74,11 @@ export function createRuntime(options: RuntimeOptions): RuntimeResult {
     throw error;
   }
 
+  const read: WooReader = Object.freeze({
+    baseUrl: options.baseUrl,
+    keys: options.readKeys,
+    ...(options.fetchImpl === undefined ? {} : { fetchImpl: options.fetchImpl }),
+  });
   const dbOptions = options.readTextFile === undefined ? {} : { readTextFile: options.readTextFile };
   const setup = decideActionSetup(options.writeKeys, resolveDbSettings(options.env, dbOptions));
   if (setup.state === 'broken') {
@@ -78,7 +86,7 @@ export function createRuntime(options: RuntimeOptions): RuntimeResult {
   }
   if (setup.state === 'off') {
     const notice = `request_refund and cancel_order are off: ${setup.reason} (read-only tools only)`;
-    return { ok: true, runtime: { policy, refund: null, cancel: null, notice, close: async () => {} } };
+    return { ok: true, runtime: { policy, read, refund: null, cancel: null, notice, close: async () => {} } };
   }
 
   const pool = createPool(setup.settings); // does not connect yet: the first request does
@@ -100,14 +108,19 @@ export function createRuntime(options: RuntimeOptions): RuntimeResult {
   const cancel = Object.freeze({ db: pool, adapter, policy: policy.cancel, storeId: policy.store.storeId });
   const notice =
     `request_refund and cancel_order are on (store ${policy.store.storeId}, database ${setup.settings.host})`;
-  return { ok: true, runtime: { policy, refund, cancel, notice, close: () => pool.end() } };
+  return { ok: true, runtime: { policy, read, refund, cancel, notice, close: () => pool.end() } };
 }
 
 /** For the entry points: prints the notice, or the problems and exits. Returns the tools' dependencies. */
 export function startRuntime(
   options: RuntimeOptions,
   actor: Actor,
-): { refundTool: RefundToolDeps | null; cancelTool: CancelToolDeps | null; close: () => Promise<void> } {
+): {
+  readTool: WooReader | null;
+  refundTool: RefundToolDeps | null;
+  cancelTool: CancelToolDeps | null;
+  close: () => Promise<void>;
+} {
   const result = createRuntime(options);
   if (!result.ok) {
     console.error(result.header);
@@ -121,5 +134,5 @@ export function startRuntime(
   console.error(runtime.notice);
   const refundTool = runtime.refund === null ? null : Object.freeze({ flow: runtime.refund, actor });
   const cancelTool = runtime.cancel === null ? null : Object.freeze({ flow: runtime.cancel, actor });
-  return { refundTool, cancelTool, close: runtime.close };
+  return { readTool: runtime.read, refundTool, cancelTool, close: runtime.close };
 }

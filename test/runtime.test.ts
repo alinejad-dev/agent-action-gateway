@@ -177,6 +177,22 @@ describe('createRuntime', () => {
     await result.runtime.close();
   });
 
+  it('the read tools get the store address and the read key, also when the action tools are off', () => {
+    for (const writeKeys of [WRITE_KEYS, null]) {
+      const result = createRuntime(options({ writeKeys }));
+      if (!result.ok) throw new Error('expected a runtime');
+      expect(result.runtime.read).toEqual({ baseUrl: 'http://localhost:8080', keys: READ_KEYS });
+      expect(Object.isFrozen(result.runtime.read)).toBe(true);
+    }
+  });
+
+  it('the read tools use the test fetch when one is given', async () => {
+    const fetchImpl: FetchLike = async () => new Response('{}', { status: 404 });
+    const result = createRuntime(options({ writeKeys: null, fetchImpl }));
+    if (!result.ok) throw new Error('expected a runtime');
+    expect(result.runtime.read.fetchImpl).toBe(fetchImpl);
+  });
+
   it('off: no pool, read-only notice, the policy is still loaded', async () => {
     const result = createRuntime(options({ writeKeys: null, env: {} }));
     if (!result.ok) throw new Error('expected ok');
@@ -246,6 +262,7 @@ describe('startRuntime', () => {
     expect(started.cancelTool?.actor).toBe('http');
     expect(started.cancelTool?.flow.policy).toEqual(loadPolicy().cancel);
     expect(Object.isFrozen(started.cancelTool)).toBe(true);
+    expect(started.readTool).toEqual({ baseUrl: 'http://localhost:8080', keys: READ_KEYS });
     expect(printed()).toBe('request_refund and cancel_order are on (store lumio-demo, database db.example.test)');
     expect(exit).not.toHaveBeenCalled();
     await started.close();
@@ -253,6 +270,7 @@ describe('startRuntime', () => {
 
   it('off: prints why and returns no tool', () => {
     const started = startRuntime(options({ writeKeys: null }), 'stdio');
+    expect(started.readTool).toEqual({ baseUrl: 'http://localhost:8080', keys: READ_KEYS });
     expect(started.refundTool).toBeNull();
     expect(started.cancelTool).toBeNull();
     expect(printed()).toBe(

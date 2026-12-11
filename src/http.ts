@@ -18,8 +18,8 @@ const ALLOWED_HOSTS = ['localhost', '127.0.0.1', '[::1]', 'host.docker.internal'
 // Built once per process: policy, store adapter, database pool. Exits on a broken configuration.
 const runtime = startRuntime(runtimeOptions, 'http');
 
-// Fresh McpServer per request (stateless); the action tools' dependencies are shared.
-const handler = createMcpHandler(() => createServer(runtime.refundTool, runtime.cancelTool));
+// Fresh McpServer per request (stateless); the tools' dependencies are shared.
+const handler = createMcpHandler(() => createServer(runtime.readTool, runtime.refundTool, runtime.cancelTool));
 const nodeHandler = toNodeHandler(handler);
 const validateHost = hostHeaderValidation(ALLOWED_HOSTS);
 const validateOrigin = localhostOriginValidation(); // requests without Origin (n8n) pass
