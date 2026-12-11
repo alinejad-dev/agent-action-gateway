@@ -1,6 +1,7 @@
 // The platform-neutral view of a store that the policy and the action tools use.
 // WooCommerce implements it now; a Shopify adapter (Phase 2.5) will return the same shapes.
 // Methods are added only when they are implemented.
+import type { StorePlatform } from './platform.js';
 
 /** Order statuses the gateway understands. Anything else is 'other', which the policy never allows. */
 export type OrderStatus =
@@ -72,7 +73,7 @@ export type FindRefundResult =
   | { outcome: 'unknown' };
 
 export interface StoreAdapter {
-  readonly platform: 'woocommerce';
+  readonly platform: StorePlatform;
   /** Reads one order fresh from the store (never from a cache). */
   getOrder(orderId: string): Promise<OrderSnapshot>;
   /** Records a refund in the store. Never throws for a store answer: see RefundResult. */

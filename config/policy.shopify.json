@@ -1,0 +1,15 @@
+{
+  "policyVersion": "2026-12-11.1",
+  "refund": {
+    "currency": "USD",
+    "autoApproveMaxCents": 2500,
+    "returnWindowDays": 30,
+    "timeZone": "UTC",
+    "refundableStatuses": ["completed"],
+    "allowPartialRefunds": true
+  },
+  "store": {
+    "platform": "shopify",
+    "storeId": "lumio-shopify"
+  }
+}

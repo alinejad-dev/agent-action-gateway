@@ -7,9 +7,20 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import * as z from 'zod/v4';
 import type { OrderStatus } from '../store/adapter.js';
+import type { StorePlatform } from '../store/platform.js';
 
 /** Default location: <repo>/config/policy.json (works from src/ with tsx and from dist/). */
 export const DEFAULT_POLICY_PATH = fileURLToPath(new URL('../../config/policy.json', import.meta.url));
+
+/** One policy file per platform. The label is what error messages show. */
+export const POLICY_FILES: Readonly<Record<StorePlatform, Readonly<{ path: string; label: string }>>> =
+  Object.freeze({
+    woocommerce: Object.freeze({ path: DEFAULT_POLICY_PATH, label: 'config/policy.json' }),
+    shopify: Object.freeze({
+      path: fileURLToPath(new URL('../../config/policy.shopify.json', import.meta.url)),
+      label: 'config/policy.shopify.json',
+    }),
+  });
 
 // Every known order status except 'other': an unknown store status can never be made refundable.
 const KNOWN_STATUSES = [
@@ -56,20 +67,40 @@ const CancelRulesSchema = z.strictObject({
     .refine((list) => new Set(list).size === list.length, 'a status is listed twice'),
 });
 
+// Which store this server acts on. Saved as store_id in every database row, so it uses the same
+// pattern as the database CHECK in migrations/001_init.sql.
+const StoreIdSchema = z.string().regex(/^[a-z0-9_-]{1,64}$/, 'lowercase letters, digits, "_" or "-" (1-64)');
+
 const StoreSettingsSchema = z.strictObject({
-  // Which store this server acts on. Saved as store_id in every database row, so it uses the same
-  // pattern as the database CHECK in migrations/001_init.sql.
-  storeId: z.string().regex(/^[a-z0-9_-]{1,64}$/, 'lowercase letters, digits, "_" or "-" (1-64)'),
+  storeId: StoreIdSchema,
   deliveredMetaKey: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/, 'letters, digits, "_" or "-" (1-64)'),
   apiRefund: z.boolean(),
   apiRestock: z.boolean(),
 });
 
+// Shopify: the shop and its apps come from .env; the policy file only names the store.
+// "platform" is written in the file so that loading the WooCommerce file for Shopify (or the reverse) fails.
+const ShopifyStoreSettingsSchema = z.strictObject({
+  platform: z.literal('shopify'),
+  storeId: StoreIdSchema,
+});
+
+const PolicyVersionSchema = z
+  .string()
+  .regex(/^[A-Za-z0-9._-]{1,40}$/, 'letters, digits, ".", "_" or "-" (1-40)');
+
 const PolicyFileSchema = z.strictObject({
-  policyVersion: z.string().regex(/^[A-Za-z0-9._-]{1,40}$/, 'letters, digits, ".", "_" or "-" (1-40)'),
+  policyVersion: PolicyVersionSchema,
   refund: RefundRulesSchema,
   cancel: CancelRulesSchema,
   store: StoreSettingsSchema,
+});
+
+// No "cancel" section: cancel_order is not supported on Shopify, and the schema refuses one.
+const ShopifyPolicyFileSchema = z.strictObject({
+  policyVersion: PolicyVersionSchema,
+  refund: RefundRulesSchema,
+  store: ShopifyStoreSettingsSchema,
 });
 
 /** What the refund policy sees. policyVersion = label from the file + "+" + 12 hex of the file's sha256. */
@@ -91,6 +122,16 @@ export type StoreSettings = Readonly<z.infer<typeof StoreSettingsSchema>>;
 
 export type LoadedPolicy = Readonly<{ refund: RefundPolicy; cancel: CancelPolicy; store: StoreSettings }>;
 
+export type ShopifyStoreSettings = Readonly<z.infer<typeof ShopifyStoreSettingsSchema>>;
+
+/** Shopify: same refund rules, no cancel rules (cancel_order is off), store settings without WooCommerce fields. */
+export type ShopifyLoadedPolicy = Readonly<{ refund: RefundPolicy; cancel: null; store: ShopifyStoreSettings }>;
+
+/** The policy of the configured platform. */
+export type PlatformPolicy =
+  | Readonly<{ platform: 'woocommerce'; policy: LoadedPolicy }>
+  | Readonly<{ platform: 'shopify'; policy: ShopifyLoadedPolicy }>;
+
 export class PolicyFileError extends Error {
   constructor(readonly problems: readonly string[]) {
     super(`Invalid policy file:\n${problems.map((problem) => `  - ${problem}`).join('\n')}`);
@@ -98,8 +139,11 @@ export class PolicyFileError extends Error {
   }
 }
 
-/** Checks the text of a policy file and returns frozen rules. Throws PolicyFileError. */
-export function parsePolicyFile(text: string): LoadedPolicy {
+/** The parsed JSON and the version (label + "+" + 12 hex of the file's sha256). Throws PolicyFileError. */
+function readPolicyText<T extends { policyVersion: string }>(
+  text: string,
+  schema: z.ZodType<T>,
+): { data: T; version: string } {
   // Same file on Windows (CRLF, BOM) and Linux (LF) = same version.
   const normalized = text.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
   let json: unknown;
@@ -108,7 +152,7 @@ export function parsePolicyFile(text: string): LoadedPolicy {
   } catch {
     throw new PolicyFileError(['the file is not valid JSON']);
   }
-  const parsed = PolicyFileSchema.safeParse(json);
+  const parsed = schema.safeParse(json);
   if (!parsed.success) {
     throw new PolicyFileError(
       parsed.error.issues.map((issue) => `${issue.path.join('.') || '(top level)'}: ${issue.message}`),
@@ -117,14 +161,23 @@ export function parsePolicyFile(text: string): LoadedPolicy {
   // The hash changes with every edit, so an audit row can't point to rules that were changed
   // without a new label.
   const hash = createHash('sha256').update(normalized, 'utf8').digest('hex').slice(0, 12);
-  const { policyVersion, refund, cancel, store } = parsed.data;
-  const version = `${policyVersion}+${hash}`;
+  return { data: parsed.data, version: `${parsed.data.policyVersion}+${hash}` };
+}
+
+function freezeRefund(refund: z.infer<typeof RefundRulesSchema>, version: string): RefundPolicy {
   return Object.freeze({
-    refund: Object.freeze({
-      ...refund,
-      refundableStatuses: Object.freeze([...refund.refundableStatuses]),
-      policyVersion: version,
-    }),
+    ...refund,
+    refundableStatuses: Object.freeze([...refund.refundableStatuses]),
+    policyVersion: version,
+  });
+}
+
+/** Checks the text of a policy file and returns frozen rules. Throws PolicyFileError. */
+export function parsePolicyFile(text: string): LoadedPolicy {
+  const { data, version } = readPolicyText(text, PolicyFileSchema);
+  const { refund, cancel, store } = data;
+  return Object.freeze({
+    refund: freezeRefund(refund, version),
     cancel: Object.freeze({
       cancellableStatuses: Object.freeze([...cancel.cancellableStatuses]),
       policyVersion: version,
@@ -133,13 +186,36 @@ export function parsePolicyFile(text: string): LoadedPolicy {
   });
 }
 
-/** Reads and checks the policy file. Throws PolicyFileError if it is missing or invalid. */
-export function loadPolicy(path: string = DEFAULT_POLICY_PATH): LoadedPolicy {
-  let text: string;
+/** Same checks for a Shopify policy file (no cancel section). Throws PolicyFileError. */
+export function parseShopifyPolicyFile(text: string): ShopifyLoadedPolicy {
+  const { data, version } = readPolicyText(text, ShopifyPolicyFileSchema);
+  return Object.freeze({
+    refund: freezeRefund(data.refund, version),
+    cancel: null,
+    store: Object.freeze({ ...data.store }),
+  });
+}
+
+function readPolicyFileText(path: string): string {
   try {
-    text = readFileSync(path, 'utf8');
+    return readFileSync(path, 'utf8');
   } catch {
     throw new PolicyFileError([`cannot read the policy file at ${path}`]);
   }
-  return parsePolicyFile(text);
+}
+
+/** Reads and checks the (WooCommerce) policy file. Throws PolicyFileError if it is missing or invalid. */
+export function loadPolicy(path: string = DEFAULT_POLICY_PATH): LoadedPolicy {
+  return parsePolicyFile(readPolicyFileText(path));
+}
+
+/** Reads and checks the policy file of this platform. Throws PolicyFileError if it is missing or invalid. */
+export function loadPlatformPolicy(
+  platform: StorePlatform,
+  path: string = POLICY_FILES[platform].path,
+): PlatformPolicy {
+  const text = readPolicyFileText(path);
+  return platform === 'woocommerce'
+    ? Object.freeze({ platform, policy: parsePolicyFile(text) })
+    : Object.freeze({ platform, policy: parseShopifyPolicyFile(text) });
 }
