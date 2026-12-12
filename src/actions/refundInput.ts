@@ -21,7 +21,7 @@ export const RefundInputSchema = z.strictObject({
     .int()
     .positive()
     .max(MAX_ORDER_ID)
-    .describe('The numeric WooCommerce order ID, e.g. 20'),
+    .describe('The numeric order ID in the store, e.g. 20 (WooCommerce) or 19130172276972 (Shopify)'),
   amount: z
     .string()
     .max(16)
