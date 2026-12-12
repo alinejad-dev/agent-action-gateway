@@ -4,9 +4,9 @@
 
 An MCP server that lets AI agents take real actions in a store, and enforces safety **in code, not in the prompt**.
 
-AI agents are good at deciding *what* to do. They should not be the last line of defence for *whether* an action is allowed. This gateway gives agents (Claude Code, Claude Desktop, n8n) a small set of well-defined tools, and puts validation, business rules, locking and an audit log in front of the real system: currently a WooCommerce store.
+AI agents are good at deciding *what* to do. They should not be the last line of defence for *whether* an action is allowed. This gateway gives agents (Claude Code, Claude Desktop, n8n) a small set of well-defined tools, and puts validation, business rules, locking and an audit log in front of the real system: a WooCommerce store or a Shopify store.
 
-> **Status: `request_refund` works and was tested live** on a real WooCommerce install with demo orders and a Supabase Postgres database, driven by Claude Code. Every refund request is checked against business rules in code, the order is re-read right before acting, duplicates are blocked in the database, larger refunds are held for a person, and every step is in an append-only audit log. `cancel_order` cancels unpaid orders under the same protections; it is tested with unit and Postgres integration tests, not yet live. Unclear store answers are finished later by an operator script that checks the store, never by a blind retry. **Not done yet:** human approval in Slack and a Shopify adapter. See [Status and roadmap](#status-and-roadmap).
+> **Status: `request_refund` works and was tested live** on a real WooCommerce install with demo orders (driven by Claude Code) and on a Shopify dev store (driven by the MCP Inspector), both with a Supabase Postgres database. Every refund request is checked against business rules in code, the order is re-read right before acting, duplicates are blocked in the database, larger refunds are held for a person, and every step is in an append-only audit log. `cancel_order` cancels unpaid WooCommerce orders under the same protections; it is tested with unit and Postgres integration tests, not yet live. Unclear store answers are finished later by an operator script that checks the store, never by a blind retry. **Not done yet:** human approval in Slack. See [Status and roadmap](#status-and-roadmap).
 
 **Demo video (91 s, English captions, no voice):** [youtu.be/lzIKX7VnKEQ](https://youtu.be/lzIKX7VnKEQ). Recorded live against the WooCommerce install and Supabase: an automatic refund, a blocked retry, a refused injection field, a refund held for a person, and the audit rows.
 
@@ -24,6 +24,7 @@ AI agents are good at deciding *what* to do. They should not be the last line of
 - **Schema-validated inputs** (zod): invalid arguments are rejected before any network call
 - **Consistent output envelope:** `{ ok: true, data }` or `{ ok: false, error: { code, message } }`
 - The two action tools, `request_refund` and `cancel_order`, are only offered when both the store write key and the database are configured. Without them the server runs read-only and says so on start-up
+- **Two store platforms:** WooCommerce (all five tools) and Shopify (`request_refund` and `ping` only). One setting, `STORE_PLATFORM`, chooses the platform; see [Shopify](#shopify)
 
 ## The request_refund tool
 
@@ -177,9 +178,53 @@ Cancel requests:
 
 The exit code is 1 only for an `ALERT` or an error; requests left for later still exit 0. It does not run by itself: an operator runs it, and that is how the `unknown` answer's "the gateway will check the store" happens. Tested end to end with a lost store answer for both actions: after reconciliation there is exactly one refund (or one cancel and one restock), the request is `succeeded`, and a replay answers `succeeded`. The script was run by hand against a WooCommerce 11.1.2 test install for refunds and against a small stand-in store for cancels; on the live Supabase database it has only run with nothing to do.
 
+## Shopify
+
+Set `STORE_PLATFORM=shopify` and the same `request_refund` runs against a Shopify store through the GraphQL Admin API (version `2026-10`). The flow, the refund rules, the database lock, the replay and the audit log are the same code as for WooCommerce; only the store adapter (`src/shopify/`) and the policy file change. Both adapters pass one shared contract test suite.
+
+| | WooCommerce | Shopify |
+|---|---|---|
+| Tools | `get_order`, `search_orders`, `request_refund`, `cancel_order`, `ping` | `request_refund` and `ping` only |
+| Policy file | `config/policy.json` | `config/policy.shopify.json`: the same refund rules; a `cancel` section is refused |
+| Credentials | A read-only REST key and a Read/Write key | Two Dev Dashboard apps: "read" (`read_orders`) for every read, "write" (`write_orders`) only for the refund call |
+| Access tokens | None (each request is signed) | Client-credentials tokens, kept in memory only, valid for the `expires_in` Shopify returns (never an assumed 24 hours) |
+| Order id | The order number, e.g. `20` | The numeric id from the admin URL (`.../orders/<id>`, 14 digits), not the display number `#1001` |
+| Delivery date | An order meta field (`deliveredMetaKey`) | The latest `deliveredAt` of the order's fulfillments, only when every fulfillment has one |
+| Request id in the store | Refund `meta_data` | The refund note `Action Gateway request <request id>` (Shopify refunds have no metafields) |
+| Store-side duplicate guard | None (measured) | Shopify's idempotency key: every `refundCreate` carries the gateway's request id |
+
+How a Shopify refund is sent:
+
+1. The order is re-read with the read app and the policy decides, exactly as on WooCommerce. Status mapping: paid and fulfilled -> `completed`, paid and unfulfilled -> `processing`, `REFUNDED` -> `refunded`, cancelled -> `cancelled`, anything else -> `other`. An archived order is read normally.
+2. Before any write, the read app checks that the order has exactly one successful `SALE` transaction in the shop currency. If not, nothing is sent and the request ends `failed` / `INVALID_REQUEST`; if that read fails, `failed` with `STORE_UNAVAILABLE` (or `AUTH`, `ORDER_NOT_FOUND`), also with nothing sent.
+3. The write app sends one `refundCreate` with `@idempotent(key: "<request id>")`: an amount against that sale, no line items (nothing is restocked), `notify: false` and the fixed note. It is never repeated.
+4. A complete answer with a refund -> `succeeded` with Shopify's refund id. A user error and no refund -> `failed` / `STORE_REFUSED`. Anything else -> `unknown`, settled later by `npm run requests:reconcile`, which looks for the note on the order's refunds with the read app.
+
+Any GraphQL error discards the whole answer: Shopify returns a field the app may not read as `null` next to an `ACCESS_DENIED` error, with HTTP 200, and a hidden value must never look like an empty one. Both apps only have Shopify's "Level 1" protected customer data access, so no customer name, email, phone or address is read (see [docs/data-protection.md](docs/data-protection.md)).
+
+**Measured on a Shopify dev store before the adapter was written (Dec 10-11, 2026):** a fulfilled order is not a delivered order (`deliveredAt` stays null until the fulfillment is marked delivered); a refund above the amount paid comes back as a user error without an error code and creates nothing; repeating `refundCreate` with the same idempotency key returns the stored answer and creates no second refund; a second token request a few seconds later returned the same token.
+
+**Live run (Dec 12, 2026):** a Shopify dev store and the same Supabase Postgres database, through the MCP Inspector:
+
+| Request | Result |
+|---|---|
+| Order fulfilled but not marked delivered, $18.00 | `rejected` / `NOT_DELIVERED`; nothing sent to Shopify |
+| Order delivered the same day, $18.00 | `succeeded` / `AUTO_APPROVE`; one refund recorded in Shopify, its note carries the request id |
+| Same key, same values again | Same answer and request id, `replayed: true`; still one refund |
+| Same order again with a new key | `rejected` / `ALREADY_REFUNDED`; the live re-read saw the refund |
+
+The database holds three requests and five audit rows for this run (three decisions, one execution, one replay), and the Shopify admin shows exactly one $18.00 refund with the gateway's request id as its reason.
+
+### Turning it on (Shopify)
+
+1. In the Shopify Dev Dashboard of the organization that owns the store, create two apps: "Action Gateway (read)" with the scope `read_orders` and "Action Gateway (write)" with `write_orders`. Release a version of each, install both on the store, and enable Level 1 protected customer data for both (no Level 2 field).
+2. `npm run shopify-keys:set-read` and `npm run shopify-keys:set-write` ask for each app's client ID and secret (and the shop name, once) with a hidden prompt; `npm run shopify-keys:status` checks them.
+3. Set your `storeId` in `config/policy.shopify.json`; `timeZone` must match the store's time zone.
+4. Add `STORE_PLATFORM=shopify` to `.env` (the MCP Inspector starts the server with its own environment: pass `-e STORE_PLATFORM=shopify` there), then `npm run build` and start the server. It prints `request_refund is on (store <id>, database <host>); cancel_order is off: not supported on shopify`. Without the write app: `request_refund is off: no Shopify write app is configured; cancel_order is not supported on shopify`.
+
 ## Policy file
 
-The business rules live in [`config/policy.json`](config/policy.json), not in a prompt:
+The business rules live in [`config/policy.json`](config/policy.json), not in a prompt. On Shopify the server loads [`config/policy.shopify.json`](config/policy.shopify.json) instead: the same `refund` section, no `cancel` section, and a `store` section with only `platform` and `storeId`.
 
 ```json
 {
@@ -253,7 +298,7 @@ flowchart TB
     end
 
     PG[(Postgres<br/>schema gateway<br/>role gateway_app<br/>verified TLS)]
-    STORE[(WooCommerce<br/>REST API)]
+    STORE[(WooCommerce REST API<br/>or Shopify GraphQL Admin API)]
 
     CC -->|stdio| ENTRY
     N8N -->|Streamable HTTP| ENTRY
@@ -265,16 +310,16 @@ flowchart TB
     FLOWS --> ADAPTER
     CP --> DBL
     RC --> DBL
-    RC -->|read key only| ADAPTER
+    RC -->|read key or read app only| ADAPTER
     DBL --> PG
-    ADAPTER -->|read-only key: every read| STORE
-    ADAPTER -->|Read/Write key: refund, cancel| STORE
+    ADAPTER -->|read-only key or read app: every read| STORE
+    ADAPTER -->|write key or write app: refund, cancel| STORE
 ```
 
 - **One server, two entry points.** Both build the same server from one factory (`server.ts`). Over HTTP the server is **stateless**: a fresh instance per request. Everything with a connection or a secret (policy, adapter, database pool) is built once per process in `runtime.ts`; the action tools are registered only when the write key and the database are configured.
 - **Action flows** (`src/actions/`) run the fixed order of steps described in [How one request runs](#how-one-request-runs): claim, live re-read, policy, decision committed, store call, result committed. They hold no rules of their own.
 - **Database layer** (`src/db/`) is the only code that writes request rows; every row change is saved together with its audit entry in one transaction, and no transaction is open while the store is called.
-- **Store layer:** `src/store/adapter.ts` is the platform-neutral adapter interface and `src/woo/` the WooCommerce version. The flows use the adapter: `getOrder` returns a small snapshot without customer data (status, paid, currency, total and refunded cents, delivery date); `createRefund` and `cancelOrder` end as done, refused or `unknown`, and "refused" is only used for store answers measured to change nothing; `findRefund` looks up a refund by the gateway's request id. Every store request goes through one function (`src/woo/request.ts`): only GET, POST and PUT, a path allowlist, no redirects, a 10 s timeout, and the store's error text is never passed on.
+- **Store layer:** `src/store/adapter.ts` is the platform-neutral adapter interface, `src/woo/` the WooCommerce version and `src/shopify/` the Shopify version; `src/store/factory.ts` builds the one that `STORE_PLATFORM` names. The flows use the adapter: `getOrder` returns a small snapshot without customer data (status, paid, currency, total and refunded cents, delivery date); `createRefund` and `cancelOrder` end as done, refused or `unknown`, and "refused" is only used for store answers measured to change nothing; `findRefund` looks up a refund by the gateway's request id. Every WooCommerce request goes through one function (`src/woo/request.ts`): only GET, POST and PUT, a path allowlist, no redirects, a 10 s timeout, and the store's error text is never passed on. Every Shopify GraphQL request goes through `src/shopify/request.ts`: POST to the GraphQL endpoint only, no redirects, a 10 s timeout, and Shopify's error messages are never passed on.
 - **Operator scripts** run as the same restricted database role. `requests:reconcile` builds the adapter without the write key.
 
 ## Security model
@@ -289,8 +334,8 @@ flowchart TB
 | Data minimisation | Only the customer's first name reaches the model. No email, phone or address |
 | Safe errors | Store and internal errors are mapped to generic codes. Technical details go to stderr, never to the model |
 | Store credentials | OAuth 1.0a signing over HTTP (the secret is never sent); Basic Auth only over HTTPS |
-| Separate store keys | Read tools use a **read-only** WooCommerce key. Action tools use a second Read/Write key that is optional: without it the server still starts, read-only. The server refuses to start if only half of it is set or if it is the same as the read key |
-| Key entry | The write key is entered through a hidden prompt (`npm run woo-write-key:set`): never shown on screen, never on a command line, never typed into an editor. Only its length is printed |
+| Separate store keys | Read tools use a **read-only** WooCommerce key. Action tools use a second Read/Write key that is optional: without it the server still starts, read-only. The server refuses to start if only half of it is set or if it is the same as the read key. On Shopify: a read app (`read_orders`) for every read and a write app (`write_orders`) only for the refund call; reconciliation never gets the write app |
+| Key entry | The write key is entered through a hidden prompt (`npm run woo-write-key:set`): never shown on screen, never on a command line, never typed into an editor. Only its length is printed. The Shopify apps' client IDs and secrets the same way (`npm run shopify-keys:set-read`, `npm run shopify-keys:set-write`) |
 | Store self-test | `npm run woo:selftest` proves on the live store that the read key cannot write and the write key can, without changing anything |
 | Client-side restriction | In n8n, the credential is restricted to `host.docker.internal`, so the token cannot be sent to any other domain |
 
@@ -317,7 +362,7 @@ Personal data, retention and the terms a merchant accepts: [docs/data-protection
 ## Requirements
 
 - Node.js 22.12 or later (developed and tested on Node 24)
-- A WooCommerce store with a REST API key (read-only is enough for the read tools; the action tools need a second Read/Write key)
+- A WooCommerce store with a REST API key (read-only is enough for the read tools; the action tools need a second Read/Write key), or a Shopify store with two Dev Dashboard apps (see [Turning it on (Shopify)](#turning-it-on-shopify))
 - For the action tools: a Postgres database. Developed on Supabase (Postgres 17); the SQL uses no Supabase-only features
 
 ## Setup
@@ -338,9 +383,11 @@ node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
 
 | Variable | Needed for | Notes |
 |---|---|---|
-| `WOO_BASE_URL` | both | e.g. `http://localhost:8080` |
-| `WOO_CONSUMER_KEY` / `WOO_CONSUMER_SECRET` | both | WooCommerce > Settings > Advanced > REST API. Permissions: **Read** |
-| `WOO_WRITE_CONSUMER_KEY` / `WOO_WRITE_CONSUMER_SECRET` | actions | Optional second key, permissions **Read/Write**. Written by `npm run woo-write-key:set`; do not type them |
+| `STORE_PLATFORM` | both | `woocommerce` (also when empty) or `shopify` |
+| `WOO_BASE_URL` | WooCommerce | e.g. `http://localhost:8080` |
+| `WOO_CONSUMER_KEY` / `WOO_CONSUMER_SECRET` | WooCommerce | WooCommerce > Settings > Advanced > REST API. Permissions: **Read** |
+| `WOO_WRITE_CONSUMER_KEY` / `WOO_WRITE_CONSUMER_SECRET` | WooCommerce actions | Optional second key, permissions **Read/Write**. Written by `npm run woo-write-key:set`; do not type them |
+| `SHOPIFY_SHOP`, `SHOPIFY_READ_CLIENT_ID` / `SHOPIFY_READ_CLIENT_SECRET`, `SHOPIFY_WRITE_CLIENT_ID` / `SHOPIFY_WRITE_CLIENT_SECRET` | Shopify | Written by `npm run shopify-keys:set-read` / `set-write`; do not type them. The read app is required; the write app only for `request_refund` |
 | `MCP_HTTP_TOKEN` | HTTP only | At least 32 characters |
 | `MCP_HTTP_PORT` | HTTP only | Default `3333` |
 | `MCP_HTTP_HOST` | HTTP only | Default `127.0.0.1` |
@@ -396,11 +443,13 @@ Run `npm run build` again after every code change and restart Claude Code. Claud
 | `npm run db:selftest` | Check the app role's permissions on the live database; always rolled back |
 | `npm run requests:cancel-pending` | List this store's refund requests waiting for a person and cancel them after `yes`, each with its audit entry |
 | `npm run requests:reconcile` | Finish this store's unclear refund and cancel requests from what the store shows (read key only), after `yes`, each with its audit entry |
-| `npm run woo-write-key:status` | Read-only: is the write key in `.env`, and does it look right? |
+| `npm run woo-write-key:status` | Read-only: is the WooCommerce write key in `.env`, and does it look right? |
 | `npm run woo-write-key:set` | Ask for the write key and secret with a hidden prompt and write them to `.env` |
-| `npm run woo:selftest` | Check on the live store that the read key is read-only and the write key can write; changes nothing |
+| `npm run woo:selftest` | WooCommerce only: check on the live store that the read key is read-only and the write key can write; changes nothing |
+| `npm run shopify-keys:status` | Read-only: are the shop name and both Shopify apps' client ID and secret in `.env`, and do they look right? |
+| `npm run shopify-keys:set-read` / `npm run shopify-keys:set-write` | Ask for one Shopify app's client ID and secret (and the shop name, if `.env` has none) with a hidden prompt and write them to `.env` |
 | `npx tsx src/scripts/check-db.ts` | Read-only: connect as the app role and print the database, user and server version |
-| `npx tsx src/scripts/check-adapter.ts [order ids]` | Read-only: the order snapshots the policy would see (default orders 20-26), and a check that an unused request id is `absent`. Built without the write key |
+| `npx tsx src/scripts/check-adapter.ts [order ids]` | Read-only: the order snapshots the policy would see (WooCommerce default: orders 20-26; Shopify: give the numeric order ids), and a check that an unused request id is `absent`. Built without the write key |
 
 ## Tests
 
@@ -420,6 +469,8 @@ Unit tests (Vitest) cover the security-critical logic, and run on every push via
 - **Store key rules:** the write key is optional but must be a complete pair and different from the read key; every rejection is tested, and no message contains the rejected value
 - **Hidden prompt:** paste, typing, Enter, cancel and Backspace handling; terminal paste markers and control characters are removed
 - **Key permission probe:** how the store's answers are judged for a read-only key and for a write key, using answers recorded from a real WooCommerce store
+- **Store adapters:** one contract test suite that both the WooCommerce and the Shopify adapter pass (order snapshot, the three refund outcomes, the four lookup outcomes, cancel per platform), with fake store answers in each platform's measured format. The Shopify adapter's own tests cover the status mapping, the delivery date, the single-sale check and the exact refund request
+- **Shopify requests and tokens:** any GraphQL error discards the data; a token is reused only until the expiry Shopify gave it; no client ID, secret or token appears in a message
 
 Integration tests run the database layer and both flows (including the 10-way races, a cancel racing a refund, and lost store answers finished by reconciliation) against a real local Postgres as the restricted app role, with an in-memory store. They are opt-in and refuse to run against anything but a local database (`localhost`, `127.0.0.1`, `::1`), because the audit log is append-only. To run them: a local Postgres with TLS, the `DB_*` settings in `.env`, `npm run migrate:apply` and `npm run app-password:rotate`, then
 
@@ -427,7 +478,7 @@ Integration tests run the database layer and both flows (including the 10-way ra
 GATEWAY_DB_TEST=1 npx vitest run
 ```
 
-Each run uses a random store id, so they can run again on the same database. At this version: 1010 unit tests in 29 files, and 105 integration tests in 4 files (skipped by `npm test`). The integration tests and the two self-tests (`npm run db:selftest`, `npm run woo:selftest`) need a real database or a real store, so they are run manually and not in CI yet.
+Each run uses a random store id, so they can run again on the same database. Currently: 1429 unit tests in 37 files, and 105 integration tests in 4 files (skipped by `npm test`). The integration tests and the two self-tests (`npm run db:selftest`, `npm run woo:selftest`) need a real database or a real store, so they are run manually and not in CI yet.
 
 ## Project structure
 
@@ -440,7 +491,7 @@ src/
   config.ts           env loading + validation (fail fast)
   actions/            refund and cancel flows: input schemas, request hashes, answers, reconciliation plans
   policy/             policy file loader + the pure refund and cancel policies
-  store/              platform-neutral StoreAdapter interface
+  store/              platform-neutral StoreAdapter interface, store errors, platform choice, adapter factory
   db/
     dbSettings.ts     database settings (pure) + pool options (verified TLS)
     dbConfig.ts       settings for scripts (fail fast)
@@ -453,7 +504,9 @@ src/
     httpConfig.ts     HTTP-only settings
   tools/              MCP tools + output envelope
   woo/                WooCommerce adapter, the one request function, money parsing,
-                      OAuth signing, error types, key rules, key permission probe
+                      OAuth signing, key rules, key permission probe
+  shopify/            Shopify adapter (GraphQL Admin API), the one GraphQL request function,
+                      in-memory app tokens, app credential rules
   scripts/
     migrate.ts            migration runner (admin)
     set-app-password.ts   app role password rotation (admin)
@@ -461,11 +514,13 @@ src/
     cancel-pending.ts     cancel refund requests waiting for a person
     reconcile.ts          finish unclear refund and cancel requests from the store (read key only)
     set-woo-write-key.ts  store write key via hidden prompt (admin)
+    set-shopify-keys.ts   Shopify app credentials via hidden prompt (admin)
     selftest-woo.ts       key permission self-test on the live store
     promptSecret.ts       hidden terminal input
     envFile.ts            safe .env line changes
     check-db.ts, check-woo.ts, check-adapter.ts   manual read-only checks
 config/policy.json    refund and cancel rules + store settings (versioned)
+config/policy.shopify.json  the same refund rules for Shopify (no cancel)
 migrations/           plain SQL, forward-only, checksummed
 docs/database.md      database design, decisions, known limits
 docs/data-protection.md  personal data, retention, merchant terms
@@ -484,7 +539,8 @@ test/                 Vitest unit tests + opt-in database integration tests
 | **Done** | `request_refund` on WooCommerce: claim, live re-read, policy, lock, replay, audit; race-tested; tested live |
 | **Done** | `cancel_order` on WooCommerce: unpaid orders only; the same claim, live re-read, policy, lock, replay and audit; race-tested; not run live yet |
 | **Done** | Reconciliation: `unknown` and interrupted refund and cancel requests are finished from what the store shows (operator script, read key only), never by a blind retry |
-| Planned | Shopify adapter: the same `request_refund` and policy, only the configuration changes |
+| **Done** | `request_refund` on Shopify (GraphQL Admin API, `STORE_PLATFORM=shopify`): the same flow and rules, Shopify's idempotency key on every refund, one contract test suite for both adapters; tested live on a Shopify dev store |
+| Planned | Read tools on Shopify (`get_order` without customer names, `search_orders`) |
 | Planned | Human approval in Slack (approve, deny, expire), a `get_action_status` tool, attack tests |
 | Planned | Daily auto-approve cap, kill switch, rate limits, `docs/security.md` with an OWASP MCP Top 10 mapping |
 
@@ -500,11 +556,17 @@ Out of scope: multi-tenant hosting, a web dashboard, a third store platform, ref
 - Two store refunds with the same request id, an order that is gone, or any other `ALERT` case keep the request open and the order locked. There is no operator tool for these yet, only SQL as the database admin.
 - Reconciliation of a cancel trusts the order's status: if a person cancels the order by hand within those 15 minutes, or re-opens it after the gateway's cancel, the request can be recorded wrongly as `succeeded` or `failed`. A stricter check would read the gateway's request id from the order meta (planned).
 - `cancel_order` never returns money and refuses paid orders, so in practice it only cancels `pending` and `on-hold` orders; a paid order must be handled by a person in the store. WooCommerce itself would cancel any order, even a `completed` one.
-- `timeZone` in `config/policy.json` must be kept equal to the store's setting by hand.
+- `timeZone` in `config/policy.json` (and `config/policy.shopify.json`) must be kept equal to the store's setting by hand.
 - An agent that keeps sending new keys can get further small refunds on the same order only while the total stays within the $25 auto-approve limit.
 - The `actor` in the audit log is the transport (`stdio` / `http`) or the script name, not a verified person. The HTTP transport has one shared bearer token.
 - The audit log is protected against the app and against mistakes, not against the database owner, who can disable triggers.
 - WooCommerce answers were measured on version 11.1.2; on other versions an unrecognised answer becomes `unknown` (safe, but it needs a person).
+- On Shopify only `request_refund` is offered: no read tools and no `cancel_order`.
+- The Shopify apps get their tokens through the client-credentials grant, which only works for stores in the app developer's own Shopify organization. A client's store would need a different grant (not built).
+- Shopify orders paid in another currency than the shop currency, and orders whose payment is not exactly one successful sale (for example authorize and capture, or split payments), are refused before anything is sent; a person handles them.
+- On Shopify the delivery date is `deliveredAt`, whatever set it (carrier tracking or a person marking the fulfillment delivered). An order with a cancelled fulfillment counts as not delivered.
+- Reconciliation on Shopify matches the refund note exactly: a person typing the same note on another refund makes it stop with an `ALERT` (duplicate). A full page of fulfillments (50), transactions (50) or refunds (100) is treated as "not sure", never as all of them.
+- According to Shopify's announcement, an app's protected customer data access must be enabled again if the app has not used it for 60 days.
 - A reused key, or a second request refused because the order is locked, leaves no audit row (a reused key leaves one stderr line).
 - Tool annotations such as `destructiveHint` are hints for the client, not a security layer.
 
