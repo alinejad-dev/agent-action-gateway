@@ -53,8 +53,8 @@ Rules for the application code that follow from the schema:
 
 | Column | Notes |
 |---|---|
-| `id uuid` | Our id; also stored in the store refund's `meta_data` for reconciliation |
-| `store_id`, `action`, `order_id text` | `order_id` is text so Shopify GIDs fit |
+| `id uuid` | Our id; also stored with the store refund for reconciliation (WooCommerce: `meta_data`; Shopify: the refund note) |
+| `store_id`, `action`, `order_id text` | `order_id` is the store's numeric order id as text (Shopify ids have 14 digits; the tools accept up to 2^53 - 1) |
 | `idempotency_key`, `request_hash` | Same key with different parameters -> error |
 | `amount_cents integer`, `currency` | `CHECK (amount_cents > 0)`; a refund must have both (`refund_has_amount`). A cancel row has neither |
 | `status` | `in_progress`, `rejected`, `pending_approval`, `succeeded`, `failed`, `unknown`, `cancelled` |
@@ -120,7 +120,7 @@ Through Supabase's shared pooler the user names are `<role>.<project-ref>`.
 | `npm run app-password:rotate` | New password for `gateway_app`. The role change and the `.env` update happen in one transaction: if `.env` cannot be written, the database change is rolled back. Then it logs in with the new password to prove it works |
 | `npm run db:selftest` | Runs as `gateway_app`: happy path plus everything that must be rejected (duplicate key, second open request, audit update/delete/truncate, DDL, privilege escalation). One transaction, always rolled back. It does not yet cover `pending_approval -> cancelled`, the reconcile transitions or cancel rows (the integration tests do) |
 | `npm run requests:cancel-pending` | Runs as `gateway_app`: lists this store's refund requests in `pending_approval`, asks for `yes`, and sets each to `cancelled` with its audit row in one transaction. Sends nothing to the store |
-| `npm run requests:reconcile` | Runs as `gateway_app`: lists this store's `unknown` and `in_progress` refund and cancel requests unchanged for 15 minutes (`updated_at`, database clock), checks each in the store with the read-only key, asks for `yes`, and finishes each with its audit row in one transaction. Ambiguous cases are left open and named for a person |
+| `npm run requests:reconcile` | Runs as `gateway_app`: lists this store's `unknown` and `in_progress` refund and cancel requests unchanged for 15 minutes (`updated_at`, database clock), checks each in the store with the read-only key (WooCommerce) or the read app (Shopify), asks for `yes`, and finishes each with its audit row in one transaction. Ambiguous cases are left open and named for a person |
 
 Applied migration files are never edited (the runner compares checksums). A fix is a new file `002_*.sql`.
 After a rotation, restart the running server. Run the self-test after every migration.

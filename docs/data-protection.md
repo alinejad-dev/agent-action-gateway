@@ -18,7 +18,7 @@ or an operator script asks about:
 | Customer first name (WooCommerce `get_order` / `search_orders` only) | Shown to the agent, never stored |
 
 The gateway never reads or stores last names, email addresses, phone numbers, postal addresses or payment details.
-The Shopify apps (Shopify support is in development) are set up with Shopify's "Level 1" protected customer data
+The Shopify apps are set up with Shopify's "Level 1" protected customer data
 access only, without any "Level 2" field (name, email, phone, address), so Shopify does not give them these fields.
 
 ## What the gateway stores
