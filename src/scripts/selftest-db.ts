@@ -9,6 +9,7 @@ import type { PoolClient } from 'pg';
 import { pool } from '../db/pool.js';
 
 const APP_ROLE = 'gateway_app';
+const APPROVER_ROLE = 'gateway_approver';
 
 // Clearly fake data, in case a row is ever seen outside this test.
 const STORE = 'selftest';
@@ -16,10 +17,16 @@ const RUN = randomUUID().slice(0, 8);
 const ORDER_1 = `selftest-${RUN}-1`;
 const ORDER_2 = `selftest-${RUN}-2`;
 const ORDER_3 = `selftest-${RUN}-3`;
+const ORDER_4 = `selftest-${RUN}-4`;
+const ORDER_5 = `selftest-${RUN}-5`;
+const ORDER_6 = `selftest-${RUN}-6`;
 const KEY_1 = `key-${RUN}-1`;
 const KEY_2 = `key-${RUN}-2`;
 const KEY_3 = `key-${RUN}-3`;
 const KEY_4 = `key-${RUN}-4`;
+const KEY_5 = `key-${RUN}-5`;
+const KEY_6 = `key-${RUN}-6`;
+const KEY_7 = `key-${RUN}-7`;
 const HASH = 'a'.repeat(64);
 
 // PostgreSQL error codes (SQLSTATE) we expect.
@@ -90,6 +97,12 @@ const CLAIM_SQL = `
   insert into gateway.action_requests
     (store_id, action, order_id, idempotency_key, request_hash, amount_cents, currency, actor)
   values ($1, 'refund', $2, $3, $4, $5, 'USD', 'selftest')
+  returning id`;
+
+const CLAIM_CANCEL_SQL = `
+  insert into gateway.action_requests
+    (store_id, action, order_id, idempotency_key, request_hash, actor)
+  values ($1, 'cancel', $2, $3, $4, 'selftest')
   returning id`;
 
 const AUDIT_SQL = `
@@ -166,6 +179,89 @@ async function runChecks(client: PoolClient): Promise<void> {
   await check(client, 'new request for the same order after it finished', allowed,
     CLAIM_SQL, [STORE, ORDER_1, KEY_4, HASH, 1800]);
 
+  // ----- Waiting for a person (migration 002) -----
+  const waiting = await check(client, 'claim a second refund request', allowed, CLAIM_SQL, [STORE, ORDER_4, KEY_5, HASH, 4000]);
+  const waitingId = String(waiting[0]?.id ?? '');
+  await check(
+    client,
+    'in_progress -> pending_approval with an expiry',
+    { allowed: true, rows: 1 },
+    `update gateway.action_requests
+        set status = 'pending_approval', decision = 'NEEDS_APPROVAL', reason_code = 'SELFTEST',
+            policy_version = 'selftest', expires_at = now() + interval '1 day'
+      where id = $1`,
+    [waitingId],
+  );
+  await check(
+    client,
+    'change the expiry after it was set',
+    { allowed: false, code: CHECK_VIOLATION },
+    "update gateway.action_requests set expires_at = now() + interval '9 days' where id = $1",
+    [waitingId],
+  );
+  await check(client, 'approve as the server role', denied,
+    "update gateway.action_requests set status = 'approved' where id = $1", [waitingId]);
+  await check(client, 'set the approver column', denied,
+    "update gateway.action_requests set approver = 'U0SELFTEST' where id = $1", [waitingId]);
+  await check(client, 'set the Slack message reference', denied,
+    "update gateway.action_requests set slack_channel = 'C0SELFTEST', slack_message_ts = '1.1' where id = $1",
+    [waitingId]);
+  await check(
+    client,
+    'expire before the expiry time',
+    { allowed: false, code: CHECK_VIOLATION },
+    "update gateway.action_requests set status = 'expired' where id = $1",
+    [waitingId],
+  );
+  await check(client, 'audit row: approval (only the approval role)', denied,
+    AUDIT_SQL, [waitingId, 'approval', STORE, ORDER_4, 'approved']);
+  await check(client, 'audit row: refusal', allowed, AUDIT_SQL, [waitingId, 'refusal', STORE, ORDER_4, 'REFUND_PENDING']);
+  await check(
+    client,
+    'operator cancel (pending_approval -> cancelled)',
+    { allowed: true, rows: 1 },
+    "update gateway.action_requests set status = 'cancelled' where id = $1",
+    [waitingId],
+  );
+
+  // ----- Reconciliation and cancel rows -----
+  const lost = await check(client, 'claim a third refund request', allowed, CLAIM_SQL, [STORE, ORDER_5, KEY_6, HASH, 1800]);
+  const lostId = String(lost[0]?.id ?? '');
+  await check(
+    client,
+    'in_progress -> unknown (no answer from the store)',
+    { allowed: true, rows: 1 },
+    "update gateway.action_requests set status = 'unknown', decision = 'AUTO_APPROVE' where id = $1",
+    [lostId],
+  );
+  await check(
+    client,
+    'reconcile: unknown -> failed',
+    { allowed: true, rows: 1 },
+    "update gateway.action_requests set status = 'failed', reason_code = 'NOT_IN_STORE' where id = $1",
+    [lostId],
+  );
+  await check(client, 'claim a cancel request (no amount)', allowed, CLAIM_CANCEL_SQL, [STORE, ORDER_6, KEY_7, HASH]);
+
+  // ----- Schema facts from migration 002 -----
+  await check(
+    client,
+    'trigger functions have a fixed search_path',
+    { allowed: true, rows: 2 },
+    `select p.proname from pg_proc p
+      where p.pronamespace = 'gateway'::regnamespace
+        and p.proname in ('action_requests_before_update', 'audit_log_append_only')
+        and p.proconfig @> array['search_path=""']`,
+  );
+  await check(
+    client,
+    'an approved request still locks the order',
+    { allowed: true, rows: 1 },
+    `select indexname from pg_indexes
+      where schemaname = 'gateway' and indexname = 'action_requests_one_open_per_order'
+        and indexdef like '%''approved''%'`,
+  );
+
   // ----- Audit log is append-only -----
   await check(client, 'UPDATE audit_log', denied, "update gateway.audit_log set outcome = 'changed' where request_id = $1", [id]);
   await check(client, 'DELETE FROM audit_log', denied, 'delete from gateway.audit_log where request_id = $1', [id]);
@@ -183,6 +279,7 @@ async function runChecks(client: PoolClient): Promise<void> {
   // ----- No privilege escalation -----
   await check(client, 'give itself CREATEROLE', denied, `alter role ${APP_ROLE} createrole`);
   await check(client, 'become the admin (SET ROLE postgres)', denied, 'set role postgres');
+  await check(client, 'become the approval role', denied, `set role ${APPROVER_ROLE}`);
 }
 
 async function main(): Promise<void> {
