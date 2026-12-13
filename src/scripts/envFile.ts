@@ -7,8 +7,9 @@ export class EnvFileError extends Error {}
 
 const KEY_NAME = /^[A-Z][A-Z0-9_]*$/;
 
-// Values we write need no quoting or escaping in a .env file.
-const SAFE_VALUE = /^[A-Za-z0-9._-]+$/;
+// Values we write need no quoting or escaping in a .env file. A comma is allowed for lists
+// (SLACK_APPROVER_IDS=U1,U2): Node's .env parser keeps it as part of the value.
+const SAFE_VALUE = /^[A-Za-z0-9._,-]+$/;
 
 // Changes the value of lines that already exist. A missing variable is an error.
 export function replaceEnvValues(text: string, updates: Record<string, string>): string {

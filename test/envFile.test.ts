@@ -1,3 +1,4 @@
+import { parseEnv } from 'node:util';
 import { describe, expect, it } from 'vitest';
 import { EnvFileError, replaceEnvValues, upsertEnvValues } from '../src/scripts/envFile.js';
 
@@ -142,6 +143,19 @@ describe('upsertEnvValues', () => {
       const message = (error as Error).message;
       expect(message).not.toContain('secret');
       expect(message).not.toContain('ck_new');
+    }
+  });
+
+  it('writes a comma-separated list that Node reads back unchanged', () => {
+    const list = 'U0ABCDEF123,W0ZYXWV9876';
+    const text = upsertEnvValues('A=1\r\n', { SLACK_APPROVER_IDS: list });
+    expect(text).toBe(`A=1\r\nSLACK_APPROVER_IDS=${list}\r\n`);
+    expect(parseEnv(text)).toEqual({ A: '1', SLACK_APPROVER_IDS: list });
+  });
+
+  it('still refuses list separators other than a comma, and spaces after a comma', () => {
+    for (const bad of ['U1;U2', 'U1|U2', 'U1, U2', 'U1,#U2']) {
+      expect(() => upsertEnvValues('A=1\n', { SLACK_APPROVER_IDS: bad })).toThrow(/not safe/);
     }
   });
 });

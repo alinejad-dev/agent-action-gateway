@@ -28,7 +28,12 @@
     "woo:selftest": "tsx src/scripts/selftest-woo.ts",
     "shopify-keys:status": "tsx src/scripts/set-shopify-keys.ts status",
     "shopify-keys:set-read": "tsx src/scripts/set-shopify-keys.ts set-read",
-    "shopify-keys:set-write": "tsx src/scripts/set-shopify-keys.ts set-write"
+    "shopify-keys:set-write": "tsx src/scripts/set-shopify-keys.ts set-write",
+    "slack-keys:status": "tsx src/scripts/set-slack-keys.ts status",
+    "slack-keys:set-app": "tsx src/scripts/set-slack-keys.ts set-app",
+    "slack-keys:set-bot": "tsx src/scripts/set-slack-keys.ts set-bot",
+    "slack-keys:set-approval": "tsx src/scripts/set-slack-keys.ts set-approval",
+    "slack-keys:check": "tsx src/scripts/set-slack-keys.ts check"
   },
   "author": "Ali Nejad",
   "license": "MIT",
