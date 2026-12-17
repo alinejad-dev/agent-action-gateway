@@ -187,8 +187,11 @@ describe.skipIf(!ENABLED)('cancel requests on a real Postgres (GATEWAY_DB_TEST=1
 
     const cancel = claimFor('2006');
     expect((await claimCancel(pool, cancel)).outcome).toBe('claimed');
+    const cancelRow = await claimCancel(pool, cancel); // replay: the row that holds the key
+    if (cancelRow.outcome !== 'replay') throw new Error('expected replay');
     expect(await claimRefund(pool, refundClaimFor('2006', cancel.idempotencyKey))).toEqual({
       outcome: 'key_reused',
+      blockingId: cancelRow.row.id,
     });
   });
 
@@ -197,7 +200,7 @@ describe.skipIf(!ENABLED)('cancel requests on a real Postgres (GATEWAY_DB_TEST=1
     expect(await claimCancel(pool, claimFor('2007'))).toEqual({ outcome: 'pending' });
 
     const cancel = await claimNew('2008');
-    expect(await claimRefund(pool, refundClaimFor('2008'))).toEqual({ outcome: 'pending' });
+    expect(await claimRefund(pool, refundClaimFor('2008'))).toEqual({ outcome: 'pending', blockingId: cancel.id });
     await decide(cancel.id, PAID); // finished -> the order is free for a refund again
     expect((await claimRefund(pool, refundClaimFor('2008'))).outcome).toBe('claimed');
   });
@@ -276,7 +279,7 @@ describe.skipIf(!ENABLED)('cancel requests on a real Postgres (GATEWAY_DB_TEST=1
     });
     expect(done.status).toBe('unknown');
     expect(await claimCancel(pool, claimFor('2012'))).toEqual({ outcome: 'pending' });
-    expect(await claimRefund(pool, refundClaimFor('2012'))).toEqual({ outcome: 'pending' });
+    expect(await claimRefund(pool, refundClaimFor('2012'))).toEqual({ outcome: 'pending', blockingId: row.id });
   });
 
   it('read error: ORDER_NOT_FOUND -> rejected; STORE_UNAVAILABLE -> failed with no decision', async () => {

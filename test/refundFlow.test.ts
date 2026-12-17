@@ -27,7 +27,8 @@ function stepOf(sql: string): string {
   if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') return sql;
   if (sql.startsWith('insert into gateway.action_requests')) return 'claim';
   if (sql.startsWith('select request_hash')) return 'select';
-  if (sql.startsWith('select id from gateway.action_requests')) return 'denied';
+  if (sql.startsWith('select id from gateway.action_requests') && sql.includes("status = 'denied'")) return 'denied';
+  if (sql.startsWith('select id from gateway.action_requests') && sql.includes('status in (')) return 'open';
   if (sql.startsWith('update gateway.action_requests')) return 'update';
   if (sql.startsWith('insert into gateway.audit_log')) return 'audit';
   throw new Error(`unexpected SQL: ${sql}`);
@@ -493,7 +494,7 @@ describe('runRefund: a person denied a refund for this order recently (PREVIOUSL
     const stored = dbRow({ request_hash: HASH, ...AUTO, status: 'succeeded', store_refund_id: '37' });
     const replay = setup([duplicate('action_requests_idempotency_key'), { rows: [stored] }, { rowCount: 1 }], order());
     await runRefund(replay.deps, input(), 'stdio');
-    const busy = setup([duplicate('action_requests_one_open_per_order'), { rows: [] }], order());
+    const busy = setup([duplicate('action_requests_one_open_per_order'), { rows: [] }, { rows: [] }], order());
     await runRefund(busy.deps, input(), 'stdio');
     expect(replay.denialQueries).toEqual([]);
     expect(busy.denialQueries).toEqual([]);
@@ -524,21 +525,54 @@ describe('runRefund: duplicates (decided from the stored row)', () => {
     await expect(runRefund(t.deps, input(), 'stdio')).rejects.toBe(auditError);
   });
 
-  it('same key, other values: IDEMPOTENCY_KEY_REUSED with one log line without the key or the amount', async () => {
+  it('same key, other values: IDEMPOTENCY_KEY_REUSED, a refusal entry on the row with the key, one log line', async () => {
     const stored = dbRow({ request_hash: 'a'.repeat(64) });
-    const t = setup([duplicate('action_requests_idempotency_key'), { rows: [stored] }], order());
-    const answer = await runRefund(t.deps, input(), 'stdio');
+    const t = setup([duplicate('action_requests_idempotency_key'), { rows: [stored] }, { rowCount: 1 }], order());
+    const answer = await runRefund(t.deps, input({ order_id: 21, amount: '55.00' }), 'http');
     expect(answer).toBe(KEY_REUSED_ANSWER);
-    expect(t.timeline).toEqual(['pool:claim', 'pool:select']);
-    expect(logged()).toEqual(['[request_refund] IDEMPOTENCY_KEY_REUSED order 20 (actor stdio)']);
+    expect(t.timeline).toEqual(['pool:claim', 'pool:select', 'pool:audit']);
+    // blocking row, tool, code, actor, detail with the order asked for: never the key or the amount
+    expect(t.queries[2]?.params).toEqual([ID, 'request_refund', 'IDEMPOTENCY_KEY_REUSED', 'http',
+      '{"requestedOrderId":"21"}']);
+    expect(JSON.stringify(t.queries[2]?.params)).not.toMatch(/agent-key|55|5500/);
+    expect(logged()).toEqual(['[request_refund] IDEMPOTENCY_KEY_REUSED order 21 (actor http)']);
   });
 
-  it('another open request for the order: REFUND_PENDING, nothing written, no log line', async () => {
-    const t = setup([duplicate('action_requests_one_open_per_order'), { rows: [] }], order());
+  it('another open request for the order: REFUND_PENDING, a refusal entry on that request, no log line', async () => {
+    const t = setup(
+      [duplicate('action_requests_one_open_per_order'), { rows: [] }, { rows: [{ id: '9c3a1f00-0000-4000-8000-0000000b10c4' }] }, { rowCount: 1 }],
+      order(),
+    );
     const answer = await runRefund(t.deps, input(), 'stdio');
     expect(answer).toBe(REFUND_PENDING_ANSWER);
-    expect(t.timeline).toEqual(['pool:claim', 'pool:select']);
+    expect(t.timeline).toEqual(['pool:claim', 'pool:select', 'pool:open', 'pool:audit']);
+    expect(t.queries[2]?.params).toEqual(['lumio-demo', '20']);
+    expect(t.queries[3]?.params).toEqual(['9c3a1f00-0000-4000-8000-0000000b10c4', 'request_refund', 'REFUND_PENDING', 'stdio',
+      '{"requestedOrderId":"20"}']);
     expect(logged()).toEqual([]);
+  });
+
+  it('the open request finished in the meantime: REFUND_PENDING, no audit entry, one log line', async () => {
+    const t = setup([duplicate('action_requests_one_open_per_order'), { rows: [] }, { rows: [] }], order());
+    const answer = await runRefund(t.deps, input(), 'stdio');
+    expect(answer).toBe(REFUND_PENDING_ANSWER);
+    expect(t.timeline).toEqual(['pool:claim', 'pool:select', 'pool:open']);
+    expect(logged()).toEqual([
+      '[request_refund] REFUND_PENDING order 20: the open request finished in the meantime, no audit entry ' +
+        '(actor stdio)',
+    ]);
+  });
+
+  it('a refusal entry that cannot be written is thrown (no answer without its entry)', async () => {
+    const keyError = new Error('audit insert failed');
+    const reused = setup([duplicate('action_requests_idempotency_key'), { rows: [dbRow({ request_hash: 'a'.repeat(64) })] },
+      keyError], order());
+    await expect(runRefund(reused.deps, input(), 'stdio')).rejects.toBe(keyError);
+    const busy = setup([duplicate('action_requests_one_open_per_order'), { rows: [] }, { rows: [{ id: '9c3a1f00-0000-4000-8000-0000000b10c4' }] },
+      { rowCount: 0 }], order());
+    await expect(runRefund(busy.deps, input(), 'stdio')).rejects.toThrow(
+      'recordRefusal: expected to insert 1 row, inserted 0',
+    );
   });
 });
 

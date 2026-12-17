@@ -4,7 +4,14 @@
 // Each database step is one short statement or one short transaction; no transaction is open
 // while the store is called, and the store refund is only sent after the decision step is committed.
 // Once a request is claimed it always runs to the end (no abort): stopping halfway would leave it locked.
-import { claimRefund, findRecentDenial, recordReplay, recordStep, type RequestsDb } from '../db/refundRequests.js';
+import {
+  claimRefund,
+  findRecentDenial,
+  recordRefusal,
+  recordReplay,
+  recordStep,
+  type RequestsDb,
+} from '../db/refundRequests.js';
 import type { ApprovalPolicy, RefundPolicy } from '../policy/policyFile.js';
 import { calendarDateIn, decideRefund } from '../policy/refund.js';
 import type { OrderSnapshot, RefundResult, StoreAdapter } from '../store/adapter.js';
@@ -59,10 +66,30 @@ export async function runRefund(deps: RefundFlowDeps, input: RefundInput, actor:
       await recordReplay(deps.db, claim.row, actor);
       return answerFromRow(claim.row, true);
     case 'key_reused':
-      // No row of its own, so no audit entry (migration 002). Neither the key nor the amount is logged.
+      // No row of its own: the refusal is audited on the row that holds the key. Neither the key nor the
+      // amount is logged or written.
       console.error(`${LOG} IDEMPOTENCY_KEY_REUSED order ${request.orderId} (actor ${actor})`);
+      await recordRefusal(deps.db, {
+        blockingId: claim.blockingId,
+        code: 'IDEMPOTENCY_KEY_REUSED',
+        actor,
+        requestedOrderId: request.orderId,
+      });
       return KEY_REUSED_ANSWER;
     case 'pending':
+      // Audited on the open request that locks the order. If it finished in the meantime there is no row
+      // to point to: the answer stays REFUND_PENDING (the caller simply tries again later).
+      if (claim.blockingId === null) {
+        console.error(`${LOG} REFUND_PENDING order ${request.orderId}: the open request finished in the meantime, ` +
+          `no audit entry (actor ${actor})`);
+      } else {
+        await recordRefusal(deps.db, {
+          blockingId: claim.blockingId,
+          code: 'REFUND_PENDING',
+          actor,
+          requestedOrderId: request.orderId,
+        });
+      }
       return REFUND_PENDING_ANSWER;
     case 'claimed':
       return runClaimed(deps, claim.row, request.orderId);

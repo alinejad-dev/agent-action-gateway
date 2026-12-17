@@ -5,6 +5,7 @@ import {
   claimRefund,
   classifyUniqueViolation,
   findRecentDenial,
+  recordRefusal,
   listPendingRefunds,
   listReconcileCandidates,
   readByKey,
@@ -254,13 +255,22 @@ describe('claimRefund', () => {
       pgError('23505', 'action_requests_idempotency_key'),
       { rows: [dbRow({ request_hash: OTHER_HASH })] },
     ]);
-    await expect(claimRefund(fake.db, CLAIM)).resolves.toEqual({ outcome: 'key_reused' });
+    await expect(claimRefund(fake.db, CLAIM)).resolves.toEqual({ outcome: 'key_reused', blockingId: ID });
+    expect(fake.calls).toHaveLength(2);
+  });
+
+  it('same key, other hash, but the row has no usable id -> throws (a bug), naming only the column', async () => {
+    const fake = fakeDb([
+      pgError('23505', 'action_requests_idempotency_key'),
+      { rows: [dbRow({ request_hash: OTHER_HASH, id: 7 })] },
+    ]);
+    await expect(claimRefund(fake.db, CLAIM)).rejects.toThrow(new Error('claimRefund: unexpected value in column id'));
   });
 
   it('same key used by another action (no amount) -> key_reused, not a crash', async () => {
     const cancelRow = dbRow({ action: 'cancel', amount_cents: null, currency: null, request_hash: OTHER_HASH });
     const fake = fakeDb([pgError('23505', 'action_requests_idempotency_key'), { rows: [cancelRow] }]);
-    await expect(claimRefund(fake.db, CLAIM)).resolves.toEqual({ outcome: 'key_reused' });
+    await expect(claimRefund(fake.db, CLAIM)).resolves.toEqual({ outcome: 'key_reused', blockingId: ID });
   });
 
   it('the stored row decides, not the index: open_order + a row with this key -> replay', async () => {
@@ -271,10 +281,31 @@ describe('claimRefund', () => {
     await expect(claimRefund(fake.db, CLAIM)).resolves.toEqual({ outcome: 'replay', row: STORED });
   });
 
-  it('order locked and no row with this key -> pending', async () => {
-    const fake = fakeDb([pgError('23505', 'action_requests_one_open_per_order'), { rows: [] }]);
-    await expect(claimRefund(fake.db, CLAIM)).resolves.toEqual({ outcome: 'pending' });
-    expect(fake.calls).toHaveLength(2);
+  it('order locked and no row with this key -> pending, with the open request that locks the order', async () => {
+    const fake = fakeDb([pgError('23505', 'action_requests_one_open_per_order'), { rows: [] }, { rows: [{ id: '9c3a1f00-0000-4000-8000-0000000b10c4' }] }]);
+    await expect(claimRefund(fake.db, CLAIM)).resolves.toEqual({ outcome: 'pending', blockingId: '9c3a1f00-0000-4000-8000-0000000b10c4' });
+    expect(fake.calls).toHaveLength(3);
+    expect(fake.calls[2]?.via).toBe('pool');
+    expect(fake.calls[2]?.sql).toBe(
+      'select id from gateway.action_requests\n' +
+        "  where store_id = $1 and order_id = $2 and status in ('in_progress', 'pending_approval', 'approved', 'unknown')",
+    );
+    expect(fake.calls[2]?.params).toEqual(['lumio-demo', '20']);
+  });
+
+  it('order locked, but the open request finished in the meantime -> pending without a blocking id', async () => {
+    const fake = fakeDb([pgError('23505', 'action_requests_one_open_per_order'), { rows: [] }, { rows: [] }]);
+    await expect(claimRefund(fake.db, CLAIM)).resolves.toEqual({ outcome: 'pending', blockingId: null });
+  });
+
+  it('the open request: an id that is not a string, or two rows, is a bug and throws', async () => {
+    const badId = fakeDb([pgError('23505', 'action_requests_one_open_per_order'), { rows: [] }, { rows: [{ id: 1 }] }]);
+    await expect(claimRefund(badId.db, CLAIM)).rejects.toThrow(
+      new Error('openRequestFor: unexpected value in column id'),
+    );
+    const two = fakeDb([pgError('23505', 'action_requests_one_open_per_order'), { rows: [] },
+      { rows: [{ id: 'a' }, { id: 'b' }] }]);
+    await expect(claimRefund(two.db, CLAIM)).rejects.toThrow('openRequestFor: expected exactly 1 row, got 2');
   });
 
   it('key reported as used but no row has it -> throws (cannot happen)', async () => {
@@ -537,6 +568,35 @@ describe('findRecentDenial', () => {
     await findRecentDenial(fake.db, { ...ASK, withinSeconds: 2_147_483_647 });
     await findRecentDenial(fake.db, { ...ASK, withinSeconds: 1 });
     expect(fake.calls.map((c) => c.params?.[2])).toEqual([2_147_483_647, 1]);
+  });
+});
+
+describe('recordRefusal', () => {
+  const REFUSAL = { blockingId: ID, code: 'REFUND_PENDING', actor: 'stdio', requestedOrderId: '20' } as const;
+
+  it('one audit row (no transaction): event refusal, copied store and order, nothing of the other row', async () => {
+    const fake = fakeDb([{ rowCount: 1 }]);
+    await recordRefusal(fake.db, REFUSAL);
+    expect(fake.calls).toHaveLength(1);
+    expect(fake.calls[0]?.via).toBe('pool');
+    expect(fake.calls[0]?.sql).toBe(
+      'insert into gateway.audit_log\n' +
+        '  (request_id, event_type, tool, store_id, order_id, outcome, actor, detail)\n' +
+        "  select id, 'refusal', $2, store_id, order_id, $3, $4, $5::jsonb\n" +
+        '  from gateway.action_requests where id = $1',
+    );
+    expect(fake.calls[0]?.params).toEqual([ID, 'request_refund', 'REFUND_PENDING', 'stdio', '{"requestedOrderId":"20"}']);
+  });
+
+  it('nothing inserted (no such row, or hidden by RLS) -> throws', async () => {
+    const fake = fakeDb([{ rowCount: 0 }]);
+    await expect(recordRefusal(fake.db, REFUSAL)).rejects.toThrow('recordRefusal: expected to insert 1 row, inserted 0');
+  });
+
+  it('a database error is rethrown', async () => {
+    const error = pgError('42501', undefined);
+    const fake = fakeDb([error]);
+    await expect(recordRefusal(fake.db, { ...REFUSAL, code: 'IDEMPOTENCY_KEY_REUSED' })).rejects.toBe(error);
   });
 });
 

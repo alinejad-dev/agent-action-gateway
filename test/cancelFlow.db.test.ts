@@ -293,6 +293,19 @@ describe.skipIf(!ENABLED)('cancel_order flow on a real Postgres (GATEWAY_DB_TEST
     );
     expect(summary(refund)).toBe('REFUND_PENDING');
     expect(store.cancelCalls).toBe(1);
+    // The refund's refusal is written on the open cancel row that locks the order.
+    const [row] = await rowsFor('306');
+    expect((await auditFor(row.id)).at(-1)).toEqual({
+      event_type: 'refusal',
+      tool: 'request_refund',
+      decision: null,
+      reason_code: null,
+      policy_version: null,
+      outcome: 'REFUND_PENDING',
+      amount_cents: null,
+      actor: 'stdio',
+      detail: { requestedOrderId: '306' },
+    });
   });
 
   it('the database fails after the store cancelled: row stays in_progress, order stays locked', async () => {

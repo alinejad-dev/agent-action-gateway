@@ -90,6 +90,11 @@ const INSERT_CLAIM = `insert into gateway.action_requests
 const SELECT_BY_KEY = `select request_hash, ${ROW_COLUMNS} from gateway.action_requests
   where store_id = $1 and idempotency_key = $2`;
 
+// The open request (refund or cancel) that locks this order: the same statuses as the partial unique index
+// action_requests_one_open_per_order (migration 002), so there is at most one.
+const SELECT_OPEN_FOR_ORDER = `select id from gateway.action_requests
+  where store_id = $1 and order_id = $2 and status in ('in_progress', 'pending_approval', 'approved', 'unknown')`;
+
 // Only the 5 columns the app role may update. "status = $2" catches a change made in between;
 // RLS hides finished rows and the trigger refuses a wrong transition.
 const UPDATE_ROW = `update gateway.action_requests
@@ -129,8 +134,9 @@ export type RefundClaim = Readonly<{
 export type ClaimResult =
   | { outcome: 'claimed'; row: StoredRefundRequest }
   | { outcome: 'replay'; row: StoredRefundRequest } // same key, same values: answer from this row
-  | { outcome: 'key_reused' } // same key, other values: nothing saved
-  | { outcome: 'pending' }; // another request for this order is still open: nothing saved
+  | { outcome: 'key_reused'; blockingId: string } // same key, other values: nothing saved
+  // Another request for this order is still open: nothing saved. null: it finished in the meantime.
+  | { outcome: 'pending'; blockingId: string | null };
 
 export function singleRow(rows: readonly Record<string, unknown>[], what: string): Record<string, unknown> {
   const [row] = rows;
@@ -175,15 +181,27 @@ export async function claimRefund(db: RequestsDb, claim: RefundClaim): Promise<C
     if (existing !== null) {
       // Compared before rowFromDb: a row of another action (no amount) is simply another request.
       if (existing.request_hash !== claim.requestHash) {
-        return { outcome: 'key_reused' };
+        if (typeof existing.id !== 'string') badColumn('id', 'claimRefund');
+        return { outcome: 'key_reused', blockingId: existing.id };
       }
       return { outcome: 'replay', row: rowFromDb(existing) };
     }
     if (violation === 'open_order') {
-      return { outcome: 'pending' };
+      return { outcome: 'pending', blockingId: await openRequestFor(db, claim.storeId, claim.orderId) };
     }
     throw new Error('claimRefund: the idempotency key was reported as used, but no row has it');
   }
+}
+
+/** The id of the open request that locks this order, or null if there is none (any more). */
+async function openRequestFor(db: RequestsDb, storeId: string, orderId: string): Promise<string | null> {
+  const result = await db.query(SELECT_OPEN_FOR_ORDER, [storeId, orderId]);
+  if (result.rows.length === 0) {
+    return null;
+  }
+  const { id } = singleRow(result.rows, 'openRequestFor');
+  if (typeof id !== 'string') badColumn('id', 'openRequestFor');
+  return id;
 }
 
 /** Reads the request stored under this key, or null. */
@@ -306,6 +324,34 @@ export async function recordStep(db: RequestsDb, step: RefundStep): Promise<Stor
     await insertAudit(client, REFUND_TOOL, step.id, audit.eventType, audit.outcome, actor, audit.detail);
     return row;
   });
+}
+
+/** A call that was refused without a row of its own (migration 002, event type "refusal"). */
+export type RefusalCode = 'IDEMPOTENCY_KEY_REUSED' | 'REFUND_PENDING';
+
+// request_id, store_id and order_id come from the row that blocked the call. Amount, decision, reason,
+// policy version and store refund id stay null: they belong to that other row, not to this event, and the
+// refused call's amount and key are never written. The order the caller asked for goes into detail.
+const INSERT_REFUSAL = `insert into gateway.audit_log
+  (request_id, event_type, tool, store_id, order_id, outcome, actor, detail)
+  select id, 'refusal', $2, store_id, order_id, $3, $4, $5::jsonb
+  from gateway.action_requests where id = $1`;
+
+/** Audit entry for a refused call. Throws if it was not written (like a replay: no answer without its entry). */
+export async function recordRefusal(
+  db: RequestsDb,
+  refusal: Readonly<{ blockingId: string; code: RefusalCode; actor: string; requestedOrderId: string }>,
+): Promise<void> {
+  const result = await db.query(INSERT_REFUSAL, [
+    refusal.blockingId,
+    REFUND_TOOL,
+    refusal.code,
+    refusal.actor,
+    JSON.stringify({ requestedOrderId: refusal.requestedOrderId }),
+  ]);
+  if (result.rowCount !== 1) {
+    throw new Error(`recordRefusal: expected to insert 1 row, inserted ${result.rowCount}`);
+  }
 }
 
 /** Audit entry for a replay (same key, same values). actor = who called again. */

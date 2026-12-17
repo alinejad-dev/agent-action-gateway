@@ -137,6 +137,16 @@ describe.skipIf(!ENABLED)('request_refund flow on a real Postgres (GATEWAY_DB_TE
     return result.rows;
   }
 
+  async function refusalsFor(requestId: string) {
+    const result = await pool.query(
+      `select event_type, tool, store_id, order_id, amount_cents, decision, reason_code, policy_version, outcome,
+              store_refund_id, actor, detail
+       from gateway.audit_log where request_id = $1 and event_type = 'refusal' order by id`,
+      [requestId],
+    );
+    return result.rows;
+  }
+
   async function auditFor(requestId: string) {
     const result = await pool.query(
       `select event_type, decision, reason_code, policy_version, outcome, store_refund_id, actor, detail
@@ -267,12 +277,31 @@ describe.skipIf(!ENABLED)('request_refund flow on a real Postgres (GATEWAY_DB_TE
     await runRefund(depsFor(store), input(122, '89.00', key), 'stdio');
     const stderr = vi.spyOn(console, 'error').mockImplementation(() => {});
     try {
-      const reused = await runRefund(depsFor(store), input(122, '10.00', key), 'stdio');
+      const reused = await runRefund(depsFor(store), input(125, '10.00', key), 'http');
       expect(summary(reused)).toBe('IDEMPOTENCY_KEY_REUSED');
     } finally {
       stderr.mockRestore();
     }
-    expect(await rowsFor('122')).toHaveLength(1);
+    const rows = await rowsFor('122');
+    expect(rows).toHaveLength(1);
+    expect(await rowsFor('125')).toEqual([]);
+    // The refusal is written on the row that holds the key, as the app role (RLS + the 002 audit rules).
+    expect(await refusalsFor(rows[0].id)).toEqual([
+      {
+        event_type: 'refusal',
+        tool: 'request_refund',
+        store_id: storeId,
+        order_id: '122',
+        amount_cents: null,
+        decision: null,
+        reason_code: null,
+        policy_version: null,
+        outcome: 'IDEMPOTENCY_KEY_REUSED',
+        store_refund_id: null,
+        actor: 'http',
+        detail: { requestedOrderId: '125' },
+      },
+    ]);
   });
 
   it('a request waiting for approval locks the order: a new key gets REFUND_PENDING', async () => {
@@ -281,7 +310,21 @@ describe.skipIf(!ENABLED)('request_refund flow on a real Postgres (GATEWAY_DB_TE
     const first = await runRefund(depsFor(store), input(123, '89.00', newKey()), 'stdio');
     const second = await runRefund(depsFor(store), input(123, '10.00', newKey()), 'stdio');
     expect([summary(first), summary(second)]).toEqual(['pending_approval/ABOVE_AUTO_LIMIT', 'REFUND_PENDING']);
-    expect(await rowsFor('123')).toHaveLength(1);
+    const rows = await rowsFor('123');
+    expect(rows).toHaveLength(1);
+    expect(await auditFor(rows[0].id)).toMatchObject([
+      { event_type: 'decision', decision: 'NEEDS_APPROVAL' },
+      {
+        event_type: 'refusal',
+        decision: null,
+        reason_code: null,
+        policy_version: null,
+        outcome: 'REFUND_PENDING',
+        actor: 'stdio',
+        detail: { requestedOrderId: '123' },
+      },
+    ]);
+    expect((await refusalsFor(rows[0].id))[0]).toMatchObject({ amount_cents: null, store_refund_id: null });
   });
 
   it('a missing order is rejected and leaves the order free', async () => {

@@ -137,16 +137,17 @@ describe.skipIf(!ENABLED)('refund requests on a real Postgres (GATEWAY_DB_TEST=1
 
   it('same key + other values -> key_reused (other amount, other order)', async () => {
     const claim = claimFor('1003');
-    await claimRefund(pool, claim);
+    const first = await claimRefund(pool, claim);
+    if (first.outcome !== 'claimed') throw new Error('expected claimed');
     const otherAmount = { ...claimFor('1003', 900, claim.idempotencyKey) };
-    expect(await claimRefund(pool, otherAmount)).toEqual({ outcome: 'key_reused' });
+    expect(await claimRefund(pool, otherAmount)).toEqual({ outcome: 'key_reused', blockingId: first.row.id });
     const otherOrder = { ...claimFor('1004', 1800, claim.idempotencyKey) };
-    expect(await claimRefund(pool, otherOrder)).toEqual({ outcome: 'key_reused' });
+    expect(await claimRefund(pool, otherOrder)).toEqual({ outcome: 'key_reused', blockingId: first.row.id });
   });
 
   it('a second key for an order with an open request -> pending, nothing saved', async () => {
-    await claimNew('1005');
-    expect(await claimRefund(pool, claimFor('1005'))).toEqual({ outcome: 'pending' });
+    const open = await claimNew('1005');
+    expect(await claimRefund(pool, claimFor('1005'))).toEqual({ outcome: 'pending', blockingId: open.id });
     const count = await pool.query(
       'select count(*)::int as n from gateway.action_requests where store_id = $1 and order_id = $2',
       [storeId, '1005'],
@@ -318,7 +319,7 @@ describe.skipIf(!ENABLED)('refund requests on a real Postgres (GATEWAY_DB_TEST=1
       audit: { eventType: 'execution', outcome: 'unknown', detail: {} },
     });
     expect(done.status).toBe('unknown');
-    expect(await claimRefund(pool, claimFor('1012'))).toEqual({ outcome: 'pending' });
+    expect(await claimRefund(pool, claimFor('1012'))).toEqual({ outcome: 'pending', blockingId: row.id });
   });
 
   // expires_at minus the database's now(), in seconds (null when not set).
@@ -340,7 +341,7 @@ describe.skipIf(!ENABLED)('refund requests on a real Postgres (GATEWAY_DB_TEST=1
       expiresAfterMinutes: 1440,
     });
     expect(done).toMatchObject({ status: 'pending_approval', decision: 'NEEDS_APPROVAL', amountCents: 8900 });
-    expect(await claimRefund(pool, claimFor('1013', 8900))).toEqual({ outcome: 'pending' });
+    expect(await claimRefund(pool, claimFor('1013', 8900))).toEqual({ outcome: 'pending', blockingId: row.id });
   });
 
   it('NEEDS_APPROVAL sets expires_at once, from the database clock: now() + the minutes', async () => {
