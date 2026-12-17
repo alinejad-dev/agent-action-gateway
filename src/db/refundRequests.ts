@@ -41,6 +41,9 @@ export const STATUSES: readonly RequestStatus[] = [
   'in_progress',
   'rejected',
   'pending_approval',
+  'approved',
+  'denied',
+  'expired',
   'succeeded',
   'failed',
   'unknown',
@@ -91,6 +94,15 @@ const SELECT_BY_KEY = `select request_hash, ${ROW_COLUMNS} from gateway.action_r
 // RLS hides finished rows and the trigger refuses a wrong transition.
 const UPDATE_ROW = `update gateway.action_requests
   set status = $3, decision = $4, reason_code = $5, policy_version = $6, store_refund_id = $7
+  where id = $1 and status = $2
+  returning ${ROW_COLUMNS}`;
+
+// The same change for the step that makes a request wait for a person: it also sets expires_at, once,
+// from the database clock (never the process's clock). The trigger accepts expires_at only in this step
+// (in_progress -> pending_approval) and only in the future.
+const UPDATE_ROW_PENDING = `update gateway.action_requests
+  set status = $3, decision = $4, reason_code = $5, policy_version = $6, store_refund_id = $7,
+    expires_at = now() + make_interval(mins => $8::int)
   where id = $1 and status = $2
   returning ${ROW_COLUMNS}`;
 
@@ -218,24 +230,45 @@ export type RefundStep = Readonly<{
   expectedStatus: RequestStatus;
   change: RowChange;
   audit: StepAudit;
+  // Required when change.status is pending_approval, never set otherwise (policy approval.expiresAfterMinutes).
+  // The database would accept a waiting row without an expiry, but nobody could ever approve or expire it.
+  expiresAfterMinutes?: number;
 }>;
+
+/** The UPDATE and its values for one step. A pending_approval step without minutes (or minutes elsewhere) is a bug. */
+function updateFor(step: RefundStep): { sql: string; values: unknown[] } {
+  const { change } = step;
+  const values: unknown[] = [
+    step.id,
+    step.expectedStatus,
+    change.status,
+    change.decision,
+    change.reasonCode,
+    change.policyVersion,
+    change.storeRefundId,
+  ];
+  const minutes = step.expiresAfterMinutes;
+  if (change.status !== 'pending_approval') {
+    if (minutes !== undefined) {
+      throw new Error(`recordStep: expiresAfterMinutes is only for pending_approval (not ${change.status})`);
+    }
+    return { sql: UPDATE_ROW, values };
+  }
+  if (minutes === undefined || !Number.isSafeInteger(minutes) || minutes <= 0) {
+    throw new Error('recordStep: pending_approval needs expiresAfterMinutes (a positive integer)');
+  }
+  return { sql: UPDATE_ROW_PENDING, values: [...values, minutes] };
+}
 
 /**
  * Row change + its audit entry in ONE transaction: both are saved or neither.
  * Throws if the row was not exactly one open row in the expected status.
  */
 export async function recordStep(db: RequestsDb, step: RefundStep): Promise<StoredRefundRequest> {
+  // Checked before the transaction: a bug never opens one.
+  const update = updateFor(step);
   return inTransaction(db, async (client) => {
-    const { change } = step;
-    const updated = await client.query(UPDATE_ROW, [
-      step.id,
-      step.expectedStatus,
-      change.status,
-      change.decision,
-      change.reasonCode,
-      change.policyVersion,
-      change.storeRefundId,
-    ]);
+    const updated = await client.query(update.sql, update.values);
     if (updated.rowCount !== 1) {
       throw new Error(
         `recordStep: expected to update 1 row in status ${step.expectedStatus}, updated ${updated.rowCount}`,

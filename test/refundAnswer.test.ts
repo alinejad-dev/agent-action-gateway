@@ -217,6 +217,9 @@ describe('answerFromRow', () => {
     ['failed', 'AUTO_APPROVE', 'STORE_REFUSED', /Nothing was refunded.*new idempotency_key/],
     ['in_progress', 'AUTO_APPROVE', 'WITHIN_AUTO_LIMIT', /still being processed.*Do not retry/],
     ['cancelled', 'NEEDS_APPROVAL', 'ABOVE_AUTO_LIMIT', /cancelled.*new idempotency_key/],
+    ['approved', 'NEEDS_APPROVAL', 'ABOVE_AUTO_LIMIT', /person approved.*Do not retry/],
+    ['denied', 'NEEDS_APPROVAL', 'ABOVE_AUTO_LIMIT', /person denied.*Do not retry/],
+    ['expired', 'NEEDS_APPROVAL', 'ABOVE_AUTO_LIMIT', /Nobody decided.*Nothing was refunded.*new idempotency_key/],
   ] as const)('%s is an ok answer with a fixed next step', (status, decision, reasonCode, nextStep) => {
     const answer = answerFromRow(storedRow({ status, decision, reasonCode, storeRefundId: null }), false);
     expect(answer.ok).toBe(true);
@@ -246,6 +249,9 @@ describe('answerFromRow', () => {
       'failed',
       'unknown',
       'cancelled',
+      'approved',
+      'denied',
+      'expired',
     ];
     const texts = statuses.map((status) => {
       const answer = answerFromRow(storedRow({ status }), false);
@@ -254,6 +260,21 @@ describe('answerFromRow', () => {
     for (const text of [...texts, STORE_UNAVAILABLE_MESSAGE]) {
       expect(text).not.toMatch(/money|returned|paid back/i);
     }
+  });
+});
+
+describe('the three statuses a person (or the clock) decides', () => {
+  // The exact texts (agreed Dec 17): the agent acts on them.
+  it.each([
+    ['approved', 'A person approved this refund; it is being sent to the store. Do not retry.'],
+    ['denied', 'A person denied this refund. Do not retry.'],
+    ['expired', 'Nobody decided in time. Nothing was refunded. A new request needs a new idempotency_key.'],
+  ] as const)('%s has its fixed next_step, also on replay', (status, text) => {
+    const row = storedRow({ status, decision: 'NEEDS_APPROVAL', reasonCode: 'ABOVE_AUTO_LIMIT', storeRefundId: null });
+    const first = answerFromRow(row, false);
+    const replay = answerFromRow(row, true);
+    expect(first.ok && first.data.next_step).toBe(text);
+    expect(replay).toEqual({ ...first, data: { ...(first.ok ? first.data : {}), replayed: true } });
   });
 });
 

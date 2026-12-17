@@ -135,7 +135,14 @@ export function createRuntime(options: RuntimeOptions): RuntimeResult {
 
   const pool = createPool(setup.settings); // does not connect yet: the first request does
   const { adapter } = built;
-  const refund = Object.freeze({ db: pool, adapter, policy: policy.refund, storeId, now: () => new Date() });
+  const refund = Object.freeze({
+    db: pool,
+    adapter,
+    policy: policy.refund,
+    approval: policy.approval,
+    storeId,
+    now: () => new Date(),
+  });
   const host = setup.settings.host;
   if (loaded.platform === 'shopify') {
     const notice =

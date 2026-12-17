@@ -4,7 +4,7 @@
 // while the store is called, and the store refund is only sent after the decision step is committed.
 // Once a request is claimed it always runs to the end (no abort): stopping halfway would leave it locked.
 import { claimRefund, recordReplay, recordStep, type RequestsDb } from '../db/refundRequests.js';
-import type { RefundPolicy } from '../policy/policyFile.js';
+import type { ApprovalPolicy, RefundPolicy } from '../policy/policyFile.js';
 import { calendarDateIn, decideRefund } from '../policy/refund.js';
 import type { OrderSnapshot, RefundResult, StoreAdapter } from '../store/adapter.js';
 import { StoreError } from '../store/errors.js';
@@ -28,6 +28,7 @@ export type RefundFlowDeps = Readonly<{
   db: RequestsDb;
   adapter: StoreAdapter;
   policy: RefundPolicy;
+  approval: ApprovalPolicy; // how long a person has to decide (expires_at)
   storeId: string;
   now: () => Date;
 }>;
@@ -88,6 +89,9 @@ async function runClaimed(deps: RefundFlowDeps, row: StoredRefundRequest, orderI
   // One clock reading per request: the same moment for the policy and for "today" in the audit.
   const now = deps.now();
   const decision = decideRefund(order, { amountCents: row.amountCents, currency: row.currency }, deps.policy, now);
+  // A request that waits for a person gets its expiry in the same step (database clock).
+  const expiry =
+    decision.decision === 'NEEDS_APPROVAL' ? { expiresAfterMinutes: deps.approval.expiresAfterMinutes } : {};
   const decided = await recordStep(deps.db, {
     id: row.id,
     expectedStatus: 'in_progress',
@@ -97,6 +101,7 @@ async function runClaimed(deps: RefundFlowDeps, row: StoredRefundRequest, orderI
       outcome: null,
       detail: decisionDetail(order, calendarDateIn(now, deps.policy.timeZone)),
     },
+    ...expiry,
   });
   if (decision.decision !== 'AUTO_APPROVE') {
     return answerFromRow(decided, false);

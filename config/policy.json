@@ -1,5 +1,5 @@
 {
-  "policyVersion": "2026-12-06.1",
+  "policyVersion": "2026-12-17.1",
   "refund": {
     "currency": "USD",
     "autoApproveMaxCents": 2500,
@@ -7,6 +7,10 @@
     "timeZone": "UTC",
     "refundableStatuses": ["completed"],
     "allowPartialRefunds": true
+  },
+  "approval": {
+    "expiresAfterMinutes": 1440,
+    "deniedCooldownDays": 7
   },
   "cancel": {
     "cancellableStatuses": ["pending", "on_hold", "processing"]

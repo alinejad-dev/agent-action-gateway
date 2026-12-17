@@ -18,6 +18,10 @@ function validFile(): Record<string, any> {
       refundableStatuses: ['completed'],
       allowPartialRefunds: true,
     },
+    approval: {
+      expiresAfterMinutes: 1440,
+      deniedCooldownDays: 7,
+    },
     cancel: {
       cancellableStatuses: ['pending', 'on_hold', 'processing'],
     },
@@ -51,7 +55,12 @@ describe('the committed config/policy.json', () => {
       refundableStatuses: ['completed'],
       allowPartialRefunds: true,
     });
-    expect(policy.refund.policyVersion).toMatch(/^2026-12-06\.1\+[0-9a-f]{12}$/);
+    expect(policy.refund.policyVersion).toMatch(/^2026-12-17\.1\+[0-9a-f]{12}$/);
+    expect(policy.approval).toEqual({
+      expiresAfterMinutes: 1440, // 24 hours to decide (P3-1)
+      deniedCooldownDays: 7, // a denied order cannot be asked again for 7 days, any amount (A3)
+      policyVersion: policy.refund.policyVersion,
+    });
     expect(policy.cancel).toEqual({
       cancellableStatuses: ['pending', 'on_hold', 'processing'], // never completed (P2-5)
       policyVersion: policy.refund.policyVersion,
@@ -80,6 +89,7 @@ describe('parsePolicyFile', () => {
     expect(Object.isFrozen(policy)).toBe(true);
     expect(Object.isFrozen(policy.refund)).toBe(true);
     expect(Object.isFrozen(policy.refund.refundableStatuses)).toBe(true);
+    expect(Object.isFrozen(policy.approval)).toBe(true);
     expect(Object.isFrozen(policy.cancel)).toBe(true);
     expect(Object.isFrozen(policy.cancel.cancellableStatuses)).toBe(true);
     expect(Object.isFrozen(policy.store)).toBe(true);
@@ -97,6 +107,37 @@ describe('parsePolicyFile', () => {
     expect(policy.cancel.policyVersion).toBe(policy.refund.policyVersion);
     expect('refundableStatuses' in policy.cancel).toBe(false);
     expect('cancellableStatuses' in policy.refund).toBe(false);
+  });
+
+  it('gives the approval rules the same version, kept apart from the refund rules', () => {
+    const policy = parsePolicyFile(JSON.stringify(validFile()));
+    expect(policy.approval).toEqual({
+      expiresAfterMinutes: 1440,
+      deniedCooldownDays: 7,
+      policyVersion: policy.refund.policyVersion,
+    });
+    expect('expiresAfterMinutes' in policy.refund).toBe(false);
+    expect('autoApproveMaxCents' in policy.approval).toBe(false);
+  });
+
+  it('gives a new version when only an approval rule changes', () => {
+    const changed = validFile();
+    changed.approval.expiresAfterMinutes = 60;
+    const before = parsePolicyFile(JSON.stringify(validFile())).approval.policyVersion;
+    const after = parsePolicyFile(JSON.stringify(changed)).approval.policyVersion;
+    expect(after).not.toBe(before);
+  });
+
+  it.each([
+    [5, 1],
+    [10080, 365],
+  ])('accepts the limits: %i minutes, %i days', (minutes, days) => {
+    const file = validFile();
+    file.approval = { expiresAfterMinutes: minutes, deniedCooldownDays: days };
+    expect(parsePolicyFile(JSON.stringify(file)).approval).toMatchObject({
+      expiresAfterMinutes: minutes,
+      deniedCooldownDays: days,
+    });
   });
 
   it('gives a new version when only a cancel rule changes', () => {
@@ -172,6 +213,19 @@ describe('parsePolicyFile', () => {
     ['missing refund section', (f) => { delete f.refund; }, 'refund'],
     ['missing store section', (f) => { delete f.store; }, 'store'],
     ['missing cancel section', (f) => { delete f.cancel; }, 'cancel'],
+    ['missing approval section', (f) => { delete f.approval; }, 'approval'],
+    ['unknown field in approval', (f) => { f.approval.autoApproveAfterExpiry = true; }, 'approval'],
+    ['missing expiresAfterMinutes', (f) => { delete f.approval.expiresAfterMinutes; }, 'approval.expiresAfterMinutes'],
+    ['expiry of 0 minutes', (f) => { f.approval.expiresAfterMinutes = 0; }, 'approval.expiresAfterMinutes'],
+    ['expiry below 5 minutes', (f) => { f.approval.expiresAfterMinutes = 4; }, 'approval.expiresAfterMinutes'],
+    ['expiry above 7 days', (f) => { f.approval.expiresAfterMinutes = 10081; }, 'approval.expiresAfterMinutes'],
+    ['expiry with a fraction', (f) => { f.approval.expiresAfterMinutes = 60.5; }, 'approval.expiresAfterMinutes'],
+    ['expiry as a string', (f) => { f.approval.expiresAfterMinutes = '1440'; }, 'approval.expiresAfterMinutes'],
+    ['missing deniedCooldownDays', (f) => { delete f.approval.deniedCooldownDays; }, 'approval.deniedCooldownDays'],
+    ['cooldown of 0 days', (f) => { f.approval.deniedCooldownDays = 0; }, 'approval.deniedCooldownDays'],
+    ['cooldown above 365 days', (f) => { f.approval.deniedCooldownDays = 366; }, 'approval.deniedCooldownDays'],
+    ['cooldown with a fraction', (f) => { f.approval.deniedCooldownDays = 1.5; }, 'approval.deniedCooldownDays'],
+    ['approval as an array', (f) => { f.approval = []; }, 'approval'],
     ['unknown field in cancel', (f) => { f.cancel.autoCancelPaid = true; }, 'cancel'],
     ['missing policyVersion', (f) => { delete f.policyVersion; }, 'policyVersion'],
     ['empty policyVersion', (f) => { f.policyVersion = ''; }, 'policyVersion'],

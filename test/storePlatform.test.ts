@@ -25,7 +25,7 @@ const PLATFORM_PROBLEM = 'STORE_PLATFORM: must be "woocommerce" or "shopify" (em
 
 function shopifyFile(change: (file: Record<string, unknown>) => void = () => {}): string {
   const file: Record<string, unknown> = {
-    policyVersion: '2026-12-11.1',
+    policyVersion: '2026-12-17.1',
     refund: {
       currency: 'USD',
       autoApproveMaxCents: 2500,
@@ -34,6 +34,7 @@ function shopifyFile(change: (file: Record<string, unknown>) => void = () => {})
       refundableStatuses: ['completed'],
       allowPartialRefunds: true,
     },
+    approval: { expiresAfterMinutes: 1440, deniedCooldownDays: 7 },
     store: { platform: 'shopify', storeId: 'lumio-shopify' },
   };
   change(file);
@@ -78,7 +79,16 @@ describe('the committed config/policy.shopify.json', () => {
     if (loaded.platform !== 'shopify') throw new Error('expected shopify');
     expect(loaded.policy.store).toEqual({ platform: 'shopify', storeId: 'lumio-shopify' });
     expect(loaded.policy.cancel).toBeNull();
-    expect(loaded.policy.refund.policyVersion).toMatch(/^2026-12-11\.1\+[0-9a-f]{12}$/);
+    expect(loaded.policy.refund.policyVersion).toMatch(/^2026-12-17\.1\+[0-9a-f]{12}$/);
+  });
+
+  it('has exactly the same approval rules as the WooCommerce file, with its own version', () => {
+    const { policyVersion: shopifyVersion, ...shopifyRules } = loaded.policy.approval;
+    const { policyVersion: wooVersion, ...wooRules } = loadPolicy().approval;
+    expect(shopifyRules).toEqual({ expiresAfterMinutes: 1440, deniedCooldownDays: 7 });
+    expect(shopifyRules).toEqual(wooRules);
+    expect(shopifyVersion).toBe(loaded.policy.refund.policyVersion);
+    expect(shopifyVersion).not.toBe(wooVersion);
   });
 
   it('has exactly the same refund rules as the WooCommerce file (only the version differs)', () => {
@@ -93,6 +103,7 @@ describe('the committed config/policy.shopify.json', () => {
     expect(Object.isFrozen(loaded.policy)).toBe(true);
     expect(Object.isFrozen(loaded.policy.refund)).toBe(true);
     expect(Object.isFrozen(loaded.policy.refund.refundableStatuses)).toBe(true);
+    expect(Object.isFrozen(loaded.policy.approval)).toBe(true);
     expect(Object.isFrozen(loaded.policy.store)).toBe(true);
   });
 
@@ -138,6 +149,17 @@ describe('parseShopifyPolicyFile', () => {
     expect(problems(() => parseShopifyPolicyFile(text))).toEqual([
       'store.storeId: lowercase letters, digits, "_" or "-" (1-64)',
     ]);
+  });
+
+  it('needs the approval section, checked like the WooCommerce file', () => {
+    const missing = shopifyFile((file) => {
+      delete file.approval;
+    });
+    expect(problems(() => parseShopifyPolicyFile(missing))[0]).toMatch(/^approval: /);
+    const zero = shopifyFile((file) => {
+      file.approval = { expiresAfterMinutes: 1440, deniedCooldownDays: 0 };
+    });
+    expect(problems(() => parseShopifyPolicyFile(zero))[0]).toMatch(/^approval\.deniedCooldownDays: /);
   });
 
   it('checks the refund rules like the WooCommerce file', () => {

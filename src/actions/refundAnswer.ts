@@ -12,6 +12,9 @@ export type RequestStatus =
   | 'in_progress'
   | 'rejected'
   | 'pending_approval'
+  | 'approved'
+  | 'denied'
+  | 'expired'
   | 'succeeded'
   | 'failed'
   | 'unknown'
@@ -127,6 +130,9 @@ const NEXT_STEP: Record<RequestStatus, string> = {
   pending_approval:
     'A person must approve this refund. Nothing is refunded yet. ' +
     'Do not retry: the order is locked until a decision is made.',
+  approved: 'A person approved this refund; it is being sent to the store. Do not retry.',
+  denied: 'A person denied this refund. Do not retry.',
+  expired: 'Nobody decided in time. Nothing was refunded. A new request needs a new idempotency_key.',
   unknown:
     'The store did not confirm the refund. Do not retry: the gateway will check the store and finish this request.',
   failed: 'Nothing was refunded (see reason_code). To try again, use a new idempotency_key.',

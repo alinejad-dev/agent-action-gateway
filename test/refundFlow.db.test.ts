@@ -26,7 +26,8 @@ import { formatCents } from '../src/woo/money.js';
 
 const ENABLED = process.env.GATEWAY_DB_TEST === '1';
 const LOCAL_HOSTS = ['localhost', '127.0.0.1', '::1'];
-const POLICY = loadPolicy().refund;
+const LOADED = loadPolicy();
+const POLICY = LOADED.refund;
 const NOW = new Date('2026-11-24T12:00:00Z');
 
 /** A store in memory that behaves like WooCommerce for the flow: refunds change the order. */
@@ -123,7 +124,7 @@ describe.skipIf(!ENABLED)('request_refund flow on a real Postgres (GATEWAY_DB_TE
   }
 
   function depsFor(store: FakeStore, db: RequestsDb = pool): RefundFlowDeps {
-    return { db, adapter: store, policy: POLICY, storeId, now: () => NOW };
+    return { db, adapter: store, policy: POLICY, approval: LOADED.approval, storeId, now: () => NOW };
   }
 
   async function rowsFor(orderId: string) {
@@ -185,6 +186,18 @@ describe.skipIf(!ENABLED)('request_refund flow on a real Postgres (GATEWAY_DB_TE
     const rows = await rowsFor(order.orderId);
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ status: expected.split('/')[0], policy_version: POLICY.policyVersion });
+    // Only a request that waits for a person has an expiry: 24 hours on the database clock.
+    const expiry = await pool.query(
+      'select extract(epoch from expires_at - now())::float8 as left from gateway.action_requests where id = $1',
+      [rows[0].id],
+    );
+    const left: number | null = expiry.rows[0].left;
+    if (expected.startsWith('pending_approval')) {
+      expect(left).toBeGreaterThan(1440 * 60 - 60);
+      expect(left).toBeLessThanOrEqual(1440 * 60);
+    } else {
+      expect(left).toBeNull();
+    }
   });
 
   it('an automatic refund leaves a decision and an execution entry with what the store recorded', async () => {

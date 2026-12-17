@@ -14,7 +14,9 @@ import { StoreError, type StoreErrorKind } from '../src/store/errors.js';
 type Answer = { rows?: Record<string, unknown>[]; rowCount?: number } | Error;
 type Query = { via: 'pool' | 'client'; step: string; params: unknown[] };
 
-const POLICY = loadPolicy().refund;
+const LOADED = loadPolicy();
+const POLICY = LOADED.refund;
+const APPROVAL = LOADED.approval;
 const VERSION = POLICY.policyVersion;
 const ID = '1b4e28ba-2fa1-41d2-883f-0016d3cca427';
 const HASH = 'fd98f7054726b71c9b31fde2955bf322c25a627824bdf337c20d5a30362176af'; // pinned in 4c
@@ -121,7 +123,14 @@ function setup(answers: Answer[], storeOrder: OrderSnapshot | Error, refund: Ref
   const db = fakeDb(answers, timeline);
   const store = fakeAdapter(storeOrder, refund, timeline);
   const now = vi.fn(() => NOW);
-  const deps: RefundFlowDeps = { db: db.db, adapter: store.adapter, policy: POLICY, storeId: 'lumio-demo', now };
+  const deps: RefundFlowDeps = {
+    db: db.db,
+    adapter: store.adapter,
+    policy: POLICY,
+    approval: APPROVAL,
+    storeId: 'lumio-demo',
+    now,
+  };
   return { deps, timeline, now, ...db, ...store };
 }
 
@@ -329,14 +338,27 @@ describe('runRefund: decisions without a store refund', () => {
       big,
     );
     const answer = await runRefund(t.deps, input({ order_id: 22, amount: '89.00' }), 'stdio');
+    // The 8th value: the policy's minutes; expires_at itself comes from the database clock.
     expect(t.queries[2]?.params).toEqual([ID, 'in_progress', 'pending_approval', 'NEEDS_APPROVAL',
-      'ABOVE_AUTO_LIMIT', VERSION, null]);
+      'ABOVE_AUTO_LIMIT', VERSION, null, 1440]);
     expect(t.refunds).toEqual([]);
     expect(t.timeline.at(-1)).toBe('client:COMMIT');
     expect(answer).toMatchObject({
       ok: true,
       data: { status: 'pending_approval', amount: '89.00', replayed: false },
     });
+  });
+
+  it('NEEDS_APPROVAL: the expiry minutes come from the approval policy', async () => {
+    const big = order({ orderId: '22', totalCents: 8900, deliveredOn: '2026-11-15' });
+    const t = setup(
+      [{ rows: [dbRow({ amount_cents: 8900 })] }, ...step(dbRow({ amount_cents: 8900, status: 'pending_approval',
+        decision: 'NEEDS_APPROVAL', reason_code: 'ABOVE_AUTO_LIMIT' }))],
+      big,
+    );
+    const deps = { ...t.deps, approval: { ...APPROVAL, expiresAfterMinutes: 60 } };
+    await runRefund(deps, input({ order_id: 22, amount: '89.00' }), 'stdio');
+    expect(t.queries[2]?.params?.at(-1)).toBe(60);
   });
 
   it('REJECT: saves rejected with the policy reason and never calls the store refund', async () => {

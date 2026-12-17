@@ -321,6 +321,15 @@ describe.skipIf(!ENABLED)('refund requests on a real Postgres (GATEWAY_DB_TEST=1
     expect(await claimRefund(pool, claimFor('1012'))).toEqual({ outcome: 'pending' });
   });
 
+  // expires_at minus the database's now(), in seconds (null when not set).
+  async function secondsLeft(requestId: string): Promise<number | null> {
+    const result = await pool.query(
+      'select extract(epoch from expires_at - now())::float8 as left from gateway.action_requests where id = $1',
+      [requestId],
+    );
+    return result.rows[0]?.left ?? null;
+  }
+
   it('NEEDS_APPROVAL: pending_approval keeps the order locked', async () => {
     const row = await claimNew('1013', 8900);
     const done = await recordStep(pool, {
@@ -328,9 +337,48 @@ describe.skipIf(!ENABLED)('refund requests on a real Postgres (GATEWAY_DB_TEST=1
       expectedStatus: 'in_progress',
       change: rowAfterDecision(NEEDS),
       audit: DECISION_AUDIT,
+      expiresAfterMinutes: 1440,
     });
     expect(done).toMatchObject({ status: 'pending_approval', decision: 'NEEDS_APPROVAL', amountCents: 8900 });
     expect(await claimRefund(pool, claimFor('1013', 8900))).toEqual({ outcome: 'pending' });
+  });
+
+  it('NEEDS_APPROVAL sets expires_at once, from the database clock: now() + the minutes', async () => {
+    const row = await claimNew('1301', 8900);
+    await recordStep(pool, {
+      id: row.id,
+      expectedStatus: 'in_progress',
+      change: rowAfterDecision(NEEDS),
+      audit: DECISION_AUDIT,
+      expiresAfterMinutes: 1440,
+    });
+    const left = await secondsLeft(row.id);
+    expect(left).not.toBeNull();
+    expect(left!).toBeGreaterThan(1440 * 60 - 60);
+    expect(left!).toBeLessThanOrEqual(1440 * 60);
+    // The shortest allowed expiry is still in the future, so the trigger accepts it.
+    const short = await claimNew('1302', 8900);
+    await recordStep(pool, {
+      id: short.id,
+      expectedStatus: 'in_progress',
+      change: rowAfterDecision(NEEDS),
+      audit: DECISION_AUDIT,
+      expiresAfterMinutes: 5,
+    });
+    const shortLeft = await secondsLeft(short.id);
+    expect(shortLeft!).toBeGreaterThan(5 * 60 - 60);
+    expect(shortLeft!).toBeLessThanOrEqual(5 * 60);
+  });
+
+  it('rejected and auto-approved rows get no expires_at', async () => {
+    const rejected = await claimNew('1303');
+    await recordStep(pool, { id: rejected.id, expectedStatus: 'in_progress', change: rowAfterDecision(REJECT),
+      audit: DECISION_AUDIT });
+    const auto = await claimNew('1304');
+    await recordStep(pool, { id: auto.id, expectedStatus: 'in_progress', change: rowAfterDecision(AUTO),
+      audit: DECISION_AUDIT });
+    expect(await secondsLeft(rejected.id)).toBeNull();
+    expect(await secondsLeft(auto.id)).toBeNull();
   });
 
   it('read error: ORDER_NOT_FOUND -> rejected; STORE_UNAVAILABLE -> failed with no decision', async () => {
@@ -405,6 +453,7 @@ describe.skipIf(!ENABLED)('refund requests on a real Postgres (GATEWAY_DB_TEST=1
       expectedStatus: 'in_progress',
       change: rowAfterDecision(decision),
       audit: DECISION_AUDIT,
+      ...(decision.decision === 'NEEDS_APPROVAL' ? { expiresAfterMinutes: 1440 } : {}),
     });
   }
 

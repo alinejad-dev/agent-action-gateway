@@ -66,6 +66,10 @@ const NEXT_STEP: Record<RequestStatus, string> = {
   pending_approval:
     'A person must approve this cancel. Nothing is changed yet. ' +
     'Do not retry: the order is locked until a decision is made.',
+  approved: 'A person approved this cancel; it is being sent to the store. Do not retry.',
+  denied: 'A person denied this cancel. Do not retry.',
+  expired:
+    'Nobody decided in time. Nothing was changed in the store. A new request needs a new idempotency_key.',
   unknown:
     'The store did not confirm the cancel. Do not retry: the gateway will check the store and finish this request.',
   failed: 'The order was not cancelled (see reason_code). To try again, use a new idempotency_key.',

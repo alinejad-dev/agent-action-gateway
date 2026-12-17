@@ -151,6 +151,14 @@ describe('answerFromCancelRow', () => {
       'cancelled',
       'This request was cancelled. Nothing was changed in the store. A new request needs a new idempotency_key.',
     ],
+    // A cancel never waits for a person (no NEEDS_APPROVAL; constraint decided_means_needs_approval),
+    // but the status type is shared, so a cancel row must never make the answer crash.
+    ['approved', 'A person approved this cancel; it is being sent to the store. Do not retry.'],
+    ['denied', 'A person denied this cancel. Do not retry.'],
+    [
+      'expired',
+      'Nobody decided in time. Nothing was changed in the store. A new request needs a new idempotency_key.',
+    ],
   ];
 
   it.each(texts)('status %s has its fixed next_step', (status, text) => {

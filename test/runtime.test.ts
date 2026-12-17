@@ -93,7 +93,7 @@ describe('decideActionSetup', () => {
 });
 
 describe('createRuntime', () => {
-  it('enabled: the flow gets the policy, the store id, a pool and a clock', async () => {
+  it('enabled: the flow gets the policy, the approval rules, the store id, a pool and a clock', async () => {
     const result = createRuntime(options());
     if (!result.ok) throw new Error('expected ok');
     const { runtime } = result;
@@ -101,6 +101,8 @@ describe('createRuntime', () => {
     if (refund === null) throw new Error('expected the refund tool to be on');
     expect(refund.policy).toBe(runtime.policy.refund);
     expect(refund.policy).toEqual(loadPolicy().refund);
+    expect(refund.approval).toBe(runtime.policy.approval);
+    expect(refund.approval).toEqual(loadPolicy().approval);
     expect(refund.storeId).toBe('lumio-demo');
     expect(refund.adapter.platform).toBe('woocommerce');
     expect(typeof refund.db.query).toBe('function');
@@ -357,6 +359,7 @@ describe('createRuntime on Shopify', () => {
     expect(refund.adapter).toBe(FAKE_ADAPTER);
     const shopifyPolicy = loadPlatformPolicy('shopify');
     expect(refund.policy).toEqual(shopifyPolicy.policy.refund);
+    expect(refund.approval).toEqual(shopifyPolicy.policy.approval);
     expect(runtime.policy).toEqual(shopifyPolicy.policy);
     expect(seen).toEqual([
       {

@@ -161,7 +161,18 @@ describe('rowFromDb', () => {
     });
   });
 
-  it.each(['in_progress', 'rejected', 'pending_approval', 'succeeded', 'failed', 'unknown', 'cancelled'])(
+  it.each([
+    'in_progress',
+    'rejected',
+    'pending_approval',
+    'approved',
+    'denied',
+    'expired',
+    'succeeded',
+    'failed',
+    'unknown',
+    'cancelled',
+  ])(
     'accepts status %s',
     (status) => {
       expect(rowFromDb(dbRow({ status })).status).toBe(status);
@@ -404,6 +415,75 @@ describe('recordStep', () => {
     const fake = fakeDb([{}, { rows: [], rowCount: 0 }, { thrown: 'not an Error' }]);
     await expect(recordStep(fake.db, STEP)).rejects.toThrow('recordStep: expected to update 1 row');
     expect(fake.releases).toEqual([new Error('ROLLBACK failed')]);
+  });
+});
+
+describe('recordStep: the expiry of a request that waits for a person', () => {
+  const PENDING_STEP: RefundStep = {
+    id: ID,
+    expectedStatus: 'in_progress',
+    change: {
+      status: 'pending_approval',
+      decision: 'NEEDS_APPROVAL',
+      reasonCode: 'ABOVE_AUTO_LIMIT',
+      policyVersion: 'v1',
+      storeRefundId: null,
+    },
+    audit: { eventType: 'decision', outcome: null, detail: {} },
+    expiresAfterMinutes: 1440,
+  };
+  const PENDING_ROW = dbRow({ status: 'pending_approval', decision: 'NEEDS_APPROVAL', reason_code: 'ABOVE_AUTO_LIMIT' });
+
+  it('sets expires_at from the database clock with the minutes as the 8th value', async () => {
+    const fake = fakeDb([{}, { rows: [PENDING_ROW] }, { rowCount: 1 }, {}]);
+    const row = await recordStep(fake.db, PENDING_STEP);
+    expect(row.status).toBe('pending_approval');
+    expect(fake.calls.map((c) => c.sql.split(/\s/)[0])).toEqual(['BEGIN', 'update', 'insert', 'COMMIT']);
+    expect(fake.calls[1]?.sql).toMatch(/expires_at = now\(\) \+ make_interval\(mins => \$8::int\)/);
+    expect(fake.calls[1]?.sql).toMatch(/where id = \$1 and status = \$2/);
+    expect(fake.calls[1]?.params).toEqual([
+      ID,
+      'in_progress',
+      'pending_approval',
+      'NEEDS_APPROVAL',
+      'ABOVE_AUTO_LIMIT',
+      'v1',
+      null,
+      1440,
+    ]);
+  });
+
+  it('every other step leaves expires_at alone (7 values, no expires_at in the SQL)', async () => {
+    const fake = fakeDb([{}, { rows: [REJECTED_ROW] }, { rowCount: 1 }, {}]);
+    await recordStep(fake.db, STEP);
+    expect(fake.calls[1]?.sql).not.toMatch(/expires_at/);
+    expect(fake.calls[1]?.params).toHaveLength(7);
+  });
+
+  it.each([
+    ['missing', undefined],
+    ['0', 0],
+    ['negative', -5],
+    ['a fraction', 1.5],
+    ['not a number', '1440'],
+    ['NaN', Number.NaN],
+  ])('pending_approval with minutes %s -> throws before any query (a bug)', async (_name, minutes) => {
+    const step = { ...PENDING_STEP, expiresAfterMinutes: minutes } as unknown as RefundStep;
+    const fake = fakeDb([]);
+    await expect(recordStep(fake.db, step)).rejects.toThrow(
+      'recordStep: pending_approval needs expiresAfterMinutes (a positive integer)',
+    );
+    expect(fake.calls).toEqual([]);
+    expect(fake.connects()).toBe(0);
+  });
+
+  it('minutes on a step that does not wait for a person -> throws before any query (a bug)', async () => {
+    const fake = fakeDb([]);
+    await expect(recordStep(fake.db, { ...STEP, expiresAfterMinutes: 1440 })).rejects.toThrow(
+      'recordStep: expiresAfterMinutes is only for pending_approval (not rejected)',
+    );
+    expect(fake.calls).toEqual([]);
+    expect(fake.connects()).toBe(0);
   });
 });
 

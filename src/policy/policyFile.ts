@@ -60,6 +60,16 @@ const RefundRulesSchema = z.strictObject({
   allowPartialRefunds: z.boolean(),
 });
 
+// Requests that wait for a person (Phase 3). Both values are required: a missing section stops the server.
+// Never 0: an expiry of 0 minutes would expire at once, and a cooldown of 0 days would turn off the rule that
+// a denied order cannot be asked again (for any amount) by an agent trying a smaller one.
+const ApprovalRulesSchema = z.strictObject({
+  // How long a person has to decide (database clock). 5 minutes to 7 days.
+  expiresAfterMinutes: z.int().min(5).max(10080),
+  // After a person denied a refund for an order, new refund requests for it are rejected for this many days.
+  deniedCooldownDays: z.int().min(1).max(365),
+});
+
 const CancelRulesSchema = z.strictObject({
   cancellableStatuses: z
     .array(z.enum(CANCELLABLE_STATUSES))
@@ -92,6 +102,7 @@ const PolicyVersionSchema = z
 const PolicyFileSchema = z.strictObject({
   policyVersion: PolicyVersionSchema,
   refund: RefundRulesSchema,
+  approval: ApprovalRulesSchema,
   cancel: CancelRulesSchema,
   store: StoreSettingsSchema,
 });
@@ -100,6 +111,7 @@ const PolicyFileSchema = z.strictObject({
 const ShopifyPolicyFileSchema = z.strictObject({
   policyVersion: PolicyVersionSchema,
   refund: RefundRulesSchema,
+  approval: ApprovalRulesSchema,
   store: ShopifyStoreSettingsSchema,
 });
 
@@ -117,15 +129,28 @@ export type CancelPolicy = Readonly<{
   policyVersion: string;
 }>;
 
+/** What the approval steps see. Same policyVersion as the refund rules (one file, one version). */
+export type ApprovalPolicy = Readonly<z.infer<typeof ApprovalRulesSchema> & { policyVersion: string }>;
+
 /** Store settings for the adapter (not business rules: the policy never sees them). */
 export type StoreSettings = Readonly<z.infer<typeof StoreSettingsSchema>>;
 
-export type LoadedPolicy = Readonly<{ refund: RefundPolicy; cancel: CancelPolicy; store: StoreSettings }>;
+export type LoadedPolicy = Readonly<{
+  refund: RefundPolicy;
+  approval: ApprovalPolicy;
+  cancel: CancelPolicy;
+  store: StoreSettings;
+}>;
 
 export type ShopifyStoreSettings = Readonly<z.infer<typeof ShopifyStoreSettingsSchema>>;
 
 /** Shopify: same refund rules, no cancel rules (cancel_order is off), store settings without WooCommerce fields. */
-export type ShopifyLoadedPolicy = Readonly<{ refund: RefundPolicy; cancel: null; store: ShopifyStoreSettings }>;
+export type ShopifyLoadedPolicy = Readonly<{
+  refund: RefundPolicy;
+  approval: ApprovalPolicy;
+  cancel: null;
+  store: ShopifyStoreSettings;
+}>;
 
 /** The policy of the configured platform. */
 export type PlatformPolicy =
@@ -172,12 +197,17 @@ function freezeRefund(refund: z.infer<typeof RefundRulesSchema>, version: string
   });
 }
 
+function freezeApproval(approval: z.infer<typeof ApprovalRulesSchema>, version: string): ApprovalPolicy {
+  return Object.freeze({ ...approval, policyVersion: version });
+}
+
 /** Checks the text of a policy file and returns frozen rules. Throws PolicyFileError. */
 export function parsePolicyFile(text: string): LoadedPolicy {
   const { data, version } = readPolicyText(text, PolicyFileSchema);
-  const { refund, cancel, store } = data;
+  const { refund, approval, cancel, store } = data;
   return Object.freeze({
     refund: freezeRefund(refund, version),
+    approval: freezeApproval(approval, version),
     cancel: Object.freeze({
       cancellableStatuses: Object.freeze([...cancel.cancellableStatuses]),
       policyVersion: version,
@@ -191,6 +221,7 @@ export function parseShopifyPolicyFile(text: string): ShopifyLoadedPolicy {
   const { data, version } = readPolicyText(text, ShopifyPolicyFileSchema);
   return Object.freeze({
     refund: freezeRefund(data.refund, version),
+    approval: freezeApproval(data.approval, version),
     cancel: null,
     store: Object.freeze({ ...data.store }),
   });
