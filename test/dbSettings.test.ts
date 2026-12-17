@@ -126,6 +126,45 @@ describe('resolveDbSettings', () => {
     expect(all).not.toContain('port-value-never-printed');
     expect(all).not.toContain('certs/ca.crt');
   });
+
+  // The approval process's login (Phase 3) lives in the same .env, but the MCP server must never use it.
+  describe('ignores the approver login (DB_APPROVER_USER / DB_APPROVER_PASSWORD)', () => {
+    const APPROVER = { DB_APPROVER_USER: 'gateway_approver.abc', DB_APPROVER_PASSWORD: 'approver-pass-never-used' };
+
+    it('changes nothing in valid settings', () => {
+      const without = fakeReader(PEM);
+      const withApprover = fakeReader(PEM);
+      const base = resolveDbSettings(validEnv(), { projectRoot: '/project', readTextFile: without.readTextFile });
+      const result = resolveDbSettings(
+        { ...validEnv(), ...APPROVER },
+        { projectRoot: '/project', readTextFile: withApprover.readTextFile },
+      );
+      expect(result).toEqual(base);
+      expect(result.ok && result.settings?.user).toBe('gateway_app.abc');
+      expect(result.ok && result.settings?.password).toBe(PASSWORD);
+      expect(withApprover.paths).toEqual(without.paths);
+    });
+
+    it('does not count as a database configuration on its own', () => {
+      const reader = fakeReader(PEM);
+      const result = resolveDbSettings(
+        { WOO_BASE_URL: 'http://localhost:8080', ...APPROVER },
+        { readTextFile: reader.readTextFile },
+      );
+      expect(result).toEqual({ ok: true, settings: null });
+      expect(reader.paths).toEqual([]);
+    });
+
+    it('does not fill in a missing DB_USER or DB_PASSWORD', () => {
+      const env: Record<string, string | undefined> = { ...validEnv(), ...APPROVER };
+      delete env.DB_USER;
+      delete env.DB_PASSWORD;
+      const problems = problemsOf(env);
+      expect(problems.some((problem) => problem.startsWith('DB_USER'))).toBe(true);
+      expect(problems.some((problem) => problem.startsWith('DB_PASSWORD'))).toBe(true);
+      expect(problems.join('\n')).not.toContain('approver-pass-never-used');
+    });
+  });
 });
 
 const SETTINGS: DbSettings = {
