@@ -71,6 +71,21 @@ export function rowAfterDecision(decision: RefundDecision): RowChange {
   }
 }
 
+/**
+ * A person denied a refund for this order recently (policy approval.deniedCooldownDays): any new refund
+ * request for it is rejected before the store is read, whatever the amount, so an agent cannot get
+ * around a denial by asking for less (for example under the automatic limit).
+ */
+export function rowAfterPreviousDenial(policyVersion: string): RowChange {
+  return {
+    status: 'rejected',
+    decision: 'REJECT',
+    reasonCode: 'PREVIOUSLY_DENIED',
+    policyVersion,
+    storeRefundId: null,
+  };
+}
+
 type AutoApprove = Extract<RefundDecision, { decision: 'AUTO_APPROVE' }>;
 
 /**
@@ -140,6 +155,9 @@ const NEXT_STEP: Record<RequestStatus, string> = {
   cancelled: 'This request was cancelled. Nothing was refunded. A new request needs a new idempotency_key.',
 };
 
+const PREVIOUSLY_DENIED_NEXT_STEP =
+  'A person recently denied a refund for this order. Do not retry, with any amount: a person must handle it.';
+
 export const STORE_UNAVAILABLE_MESSAGE =
   'The store did not answer while the order was being read. Nothing was sent to the store. ' +
   'To try again later, use a new idempotency_key.';
@@ -160,7 +178,10 @@ export function answerFromRow(row: StoredRefundRequest, replayed: boolean): Refu
       currency: row.currency,
       store_refund_id: row.storeRefundId,
       replayed,
-      next_step: NEXT_STEP[row.status],
+      next_step:
+        row.status === 'rejected' && row.reasonCode === 'PREVIOUSLY_DENIED'
+          ? PREVIOUSLY_DENIED_NEXT_STEP
+          : NEXT_STEP[row.status],
     },
   };
 }

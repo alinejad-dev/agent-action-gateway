@@ -1,9 +1,10 @@
 // The request_refund flow, in a fixed order:
-// claim -> live re-fetch of the order (read key) -> policy -> decision step -> store refund -> execution step.
+// claim -> recent denial? -> live re-fetch of the order (read key) -> policy -> decision step -> store refund ->
+// execution step.
 // Each database step is one short statement or one short transaction; no transaction is open
 // while the store is called, and the store refund is only sent after the decision step is committed.
 // Once a request is claimed it always runs to the end (no abort): stopping halfway would leave it locked.
-import { claimRefund, recordReplay, recordStep, type RequestsDb } from '../db/refundRequests.js';
+import { claimRefund, findRecentDenial, recordReplay, recordStep, type RequestsDb } from '../db/refundRequests.js';
 import type { ApprovalPolicy, RefundPolicy } from '../policy/policyFile.js';
 import { calendarDateIn, decideRefund } from '../policy/refund.js';
 import type { OrderSnapshot, RefundResult, StoreAdapter } from '../store/adapter.js';
@@ -14,6 +15,7 @@ import {
   REFUND_PENDING_ANSWER,
   rowAfterDecision,
   rowAfterExecution,
+  rowAfterPreviousDenial,
   rowAfterReadError,
   type RefundAnswer,
   type StoredRefundRequest,
@@ -34,6 +36,7 @@ export type RefundFlowDeps = Readonly<{
 }>;
 
 const LOG = '[request_refund]';
+const SECONDS_PER_DAY = 86_400;
 
 /**
  * Runs one request_refund call. The input already passed RefundInputSchema (checked by the MCP SDK).
@@ -67,6 +70,24 @@ export async function runRefund(deps: RefundFlowDeps, input: RefundInput, actor:
 }
 
 async function runClaimed(deps: RefundFlowDeps, row: StoredRefundRequest, orderId: string): Promise<RefundAnswer> {
+  // A person denied a refund for this order recently: reject before the store is read, any amount, no Slack.
+  // Stable until the row is saved: a new denial needs a pending request for this order, and while one is open
+  // this request could not have been claimed.
+  const denial = await findRecentDenial(deps.db, {
+    storeId: deps.storeId,
+    orderId,
+    withinSeconds: deps.approval.deniedCooldownDays * SECONDS_PER_DAY,
+  });
+  if (denial !== null) {
+    const rejected = await recordStep(deps.db, {
+      id: row.id,
+      expectedStatus: 'in_progress',
+      change: rowAfterPreviousDenial(deps.approval.policyVersion),
+      audit: { eventType: 'decision', outcome: null, detail: { step: 'denied-check', deniedRequestId: denial.id } },
+    });
+    return answerFromRow(rejected, false);
+  }
+
   let order: OrderSnapshot;
   try {
     order = await deps.adapter.getOrder(orderId);

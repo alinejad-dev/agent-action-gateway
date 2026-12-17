@@ -5,6 +5,7 @@ import {
   REFUND_PENDING_ANSWER,
   rowAfterDecision,
   rowAfterExecution,
+  rowAfterPreviousDenial,
   rowAfterReadError,
   STORE_UNAVAILABLE_MESSAGE,
   type RequestStatus,
@@ -115,6 +116,20 @@ describe('rowAfterDecision', () => {
       status: 'in_progress',
       decision: 'AUTO_APPROVE',
       reasonCode: 'WITHIN_AUTO_LIMIT',
+      policyVersion: VERSION,
+      storeRefundId: null,
+    });
+    keepsDatabaseRules(change);
+  });
+});
+
+describe('rowAfterPreviousDenial (a person denied a refund for this order recently)', () => {
+  it('rejects with PREVIOUSLY_DENIED and the policy version, nothing sent', () => {
+    const change = rowAfterPreviousDenial(VERSION);
+    expect(change).toEqual({
+      status: 'rejected',
+      decision: 'REJECT',
+      reasonCode: 'PREVIOUSLY_DENIED',
       policyVersion: VERSION,
       storeRefundId: null,
     });
@@ -275,6 +290,34 @@ describe('the three statuses a person (or the clock) decides', () => {
     const replay = answerFromRow(row, true);
     expect(first.ok && first.data.next_step).toBe(text);
     expect(replay).toEqual({ ...first, data: { ...(first.ok ? first.data : {}), replayed: true } });
+  });
+});
+
+describe('PREVIOUSLY_DENIED answer', () => {
+  const TEXT =
+    'A person recently denied a refund for this order. Do not retry, with any amount: a person must handle it.';
+
+  it('a rejected row with this code gets its own next_step, also on replay', () => {
+    const row = storedRow({ status: 'rejected', decision: 'REJECT', reasonCode: 'PREVIOUSLY_DENIED', storeRefundId: null });
+    const first = answerFromRow(row, false);
+    expect(first).toMatchObject({ ok: true, data: { status: 'rejected', reason_code: 'PREVIOUSLY_DENIED', next_step: TEXT } });
+    expect(answerFromRow(row, true)).toEqual({ ...first, data: { ...(first.ok ? first.data : {}), replayed: true } });
+  });
+
+  it('only for a rejected row: another status with the same code keeps its own text', () => {
+    const row = storedRow({ status: 'failed', decision: 'REJECT', reasonCode: 'PREVIOUSLY_DENIED', storeRefundId: null });
+    const answer = answerFromRow(row, false);
+    expect(answer.ok && answer.data.next_step).toBe(
+      'Nothing was refunded (see reason_code). To try again, use a new idempotency_key.',
+    );
+  });
+
+  it('another rejection keeps the general rejected text', () => {
+    const row = storedRow({ status: 'rejected', decision: 'REJECT', reasonCode: 'NOT_DELIVERED', storeRefundId: null });
+    const answer = answerFromRow(row, false);
+    expect(answer.ok && answer.data.next_step).toBe(
+      'This refund is not allowed (see reason_code). Do not retry the same request.',
+    );
   });
 });
 

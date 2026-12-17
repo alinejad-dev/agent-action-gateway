@@ -27,18 +27,27 @@ function stepOf(sql: string): string {
   if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') return sql;
   if (sql.startsWith('insert into gateway.action_requests')) return 'claim';
   if (sql.startsWith('select request_hash')) return 'select';
+  if (sql.startsWith('select id from gateway.action_requests')) return 'denied';
   if (sql.startsWith('update gateway.action_requests')) return 'update';
   if (sql.startsWith('insert into gateway.audit_log')) return 'audit';
   throw new Error(`unexpected SQL: ${sql}`);
 }
 
-function fakeDb(answers: Answer[], timeline: string[]) {
+// The denial check is answered from `denial` (default: none), not from the queue, and kept apart in
+// `denialQueries`, so the answers and query positions of the other steps stay as they were.
+function fakeDb(answers: Answer[], timeline: string[], denial: string | Error | null = null) {
   const queries: Query[] = [];
+  const denialQueries: Query[] = [];
   const releases: unknown[] = [];
   const query = (via: Query['via']) => async (sql: string, params: unknown[] = []) => {
     const step = stepOf(sql);
-    queries.push({ via, step, params });
     timeline.push(`${via}:${step}`);
+    if (step === 'denied') {
+      denialQueries.push({ via, step, params });
+      if (denial instanceof Error) throw denial;
+      return denial === null ? { rows: [], rowCount: 0 } : { rows: [{ id: denial }], rowCount: 1 };
+    }
+    queries.push({ via, step, params });
     const answer = answers.shift();
     if (answer === undefined) throw new Error(`fakeDb: no answer left for ${step}`);
     if (answer instanceof Error) throw answer;
@@ -49,7 +58,7 @@ function fakeDb(answers: Answer[], timeline: string[]) {
     query: query('pool'),
     connect: async () => ({ query: query('client'), release: (destroy?: unknown) => releases.push(destroy) }),
   } as unknown as RequestsDb;
-  return { db, queries, releases };
+  return { db, queries, denialQueries, releases };
 }
 
 function fakeAdapter(order: OrderSnapshot | Error, refund: RefundResult | Error, timeline: string[]) {
@@ -118,9 +127,14 @@ function input(extra: Partial<RefundInput> = {}): RefundInput {
   return { order_id: 20, amount: '18.00', currency: 'USD', idempotency_key: 'agent-key-0001', ...extra };
 }
 
-function setup(answers: Answer[], storeOrder: OrderSnapshot | Error, refund: RefundResult | Error = CREATED) {
+function setup(
+  answers: Answer[],
+  storeOrder: OrderSnapshot | Error,
+  refund: RefundResult | Error = CREATED,
+  denial: string | Error | null = null,
+) {
   const timeline: string[] = [];
-  const db = fakeDb(answers, timeline);
+  const db = fakeDb(answers, timeline, denial);
   const store = fakeAdapter(storeOrder, refund, timeline);
   const now = vi.fn(() => NOW);
   const deps: RefundFlowDeps = {
@@ -182,6 +196,7 @@ describe('runRefund: AUTO_APPROVE', () => {
 
     expect(t.timeline).toEqual([
       'pool:claim',
+      'pool:denied',
       'store:getOrder 20',
       'client:BEGIN',
       'client:update',
@@ -428,7 +443,67 @@ describe('runRefund: the order cannot be read', () => {
     const bug = new Error('bug in the adapter');
     const t = setup([{ rows: [dbRow()] }], bug);
     await expect(runRefund(t.deps, input(), 'stdio')).rejects.toBe(bug);
-    expect(t.timeline).toEqual(['pool:claim', 'store:getOrder 20']);
+    expect(t.timeline).toEqual(['pool:claim', 'pool:denied', 'store:getOrder 20']);
+  });
+});
+
+describe('runRefund: a person denied a refund for this order recently (PREVIOUSLY_DENIED)', () => {
+  const DENIED_ID = '9c3a1f00-0000-4000-8000-00000000d0d0';
+
+  it('rejects before the store is read: one step with the policy version, nothing sent', async () => {
+    const t = setup(
+      [{ rows: [dbRow()] }, ...step(dbRow({ status: 'rejected', decision: 'REJECT', reason_code: 'PREVIOUSLY_DENIED' }))],
+      order(),
+      CREATED,
+      DENIED_ID,
+    );
+    const answer = await runRefund(t.deps, input({ amount: '1.00' }), 'stdio');
+    expect(t.timeline).toEqual(['pool:claim', 'pool:denied', 'client:BEGIN', 'client:update', 'client:audit',
+      'client:COMMIT']);
+    expect(t.refunds).toEqual([]);
+    expect(t.queries[2]?.params).toEqual([ID, 'in_progress', 'rejected', 'REJECT', 'PREVIOUSLY_DENIED',
+      APPROVAL.policyVersion, null]);
+    expect(t.queries[3]?.params?.slice(1, 4)).toEqual(['decision', 'request_refund', null]);
+    expect(JSON.parse(t.queries[3]?.params?.[5] as string)).toEqual({ step: 'denied-check', deniedRequestId: DENIED_ID });
+    expect(t.now).not.toHaveBeenCalled();
+    expect(answer).toMatchObject({
+      ok: true,
+      data: {
+        status: 'rejected',
+        decision: 'REJECT',
+        reason_code: 'PREVIOUSLY_DENIED',
+        next_step:
+          'A person recently denied a refund for this order. Do not retry, with any amount: a person must handle it.',
+      },
+    });
+  });
+
+  it('asks for this store and order, within the cooldown in seconds (days x 86400)', async () => {
+    const t = setup([{ rows: [dbRow()] }, ...step(dbRow({ ...AUTO })), ...step(dbRow({ ...AUTO,
+      status: 'succeeded', store_refund_id: '37' }))], order());
+    await runRefund(t.deps, input(), 'stdio');
+    expect(t.denialQueries).toEqual([{ via: 'pool', step: 'denied', params: ['lumio-demo', '20', 7 * 86_400] }]);
+    const t2 = setup([{ rows: [dbRow()] }, ...step(dbRow({ ...AUTO })), ...step(dbRow({ ...AUTO,
+      status: 'succeeded', store_refund_id: '37' }))], order());
+    await runRefund({ ...t2.deps, approval: { ...APPROVAL, deniedCooldownDays: 2 } }, input(), 'stdio');
+    expect(t2.denialQueries[0]?.params?.[2]).toBe(2 * 86_400);
+  });
+
+  it('a replay, a reused key and a busy order never run the check (nothing claimed)', async () => {
+    const stored = dbRow({ request_hash: HASH, ...AUTO, status: 'succeeded', store_refund_id: '37' });
+    const replay = setup([duplicate('action_requests_idempotency_key'), { rows: [stored] }, { rowCount: 1 }], order());
+    await runRefund(replay.deps, input(), 'stdio');
+    const busy = setup([duplicate('action_requests_one_open_per_order'), { rows: [] }], order());
+    await runRefund(busy.deps, input(), 'stdio');
+    expect(replay.denialQueries).toEqual([]);
+    expect(busy.denialQueries).toEqual([]);
+  });
+
+  it('a database error in the check is thrown; nothing else is written, the store is not read', async () => {
+    const dbError = new Error('connection lost');
+    const t = setup([{ rows: [dbRow()] }], order(), CREATED, dbError);
+    await expect(runRefund(t.deps, input(), 'stdio')).rejects.toBe(dbError);
+    expect(t.timeline).toEqual(['pool:claim', 'pool:denied']);
   });
 });
 

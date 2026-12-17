@@ -14,6 +14,7 @@ import type { RefundAnswer } from '../src/actions/refundAnswer.js';
 import type { RefundInput } from '../src/actions/refundInput.js';
 import { createPool, resolveDbSettings } from '../src/db/dbSettings.js';
 import {
+  findRecentDenial,
   listReconcileCandidates,
   RECONCILE_ACTOR,
   recordStep,
@@ -542,5 +543,143 @@ describe.skipIf(!ENABLED)('request_refund flow on a real Postgres (GATEWAY_DB_TE
   it('leaves no connection checked out', async () => {
     expect(pool.totalCount).toBe(pool.idleCount);
     expect(pool.waitingCount).toBe(0);
+  });
+});
+
+// A3: a person's denial blocks every new refund request for the order (any amount) for the cooldown.
+// Only gateway_approver can deny (trigger), so this block also connects as that role: DB_APPROVER_USER and
+// DB_APPROVER_PASSWORD in .env. Sandbox only, like every GATEWAY_DB_TEST run.
+describe.skipIf(!ENABLED)('PREVIOUSLY_DENIED with a real gateway_approver (GATEWAY_DB_TEST=1)', () => {
+  let app: Pool;
+  let approver: Pool;
+  const storeId = `ideny-${randomBytes(4).toString('hex')}`;
+  let keyCounter = 0;
+  const APPROVER = 'U0ITEST01';
+
+  function newKey(): string {
+    keyCounter += 1;
+    return `ideny-key-${keyCounter}`;
+  }
+
+  function deps(store: FakeStore, onStore = storeId): RefundFlowDeps {
+    return { db: app, adapter: store, policy: POLICY, approval: LOADED.approval, storeId: onStore, now: () => NOW };
+  }
+
+  /** What the approval process will do on Deny (part B), reduced to the row change. */
+  async function denyAsPerson(requestId: string): Promise<void> {
+    const result = await approver.query(
+      `update gateway.action_requests set status = 'denied', approver = $2
+       where id = $1 and status = 'pending_approval' and expires_at > now()`,
+      [requestId, APPROVER],
+    );
+    if (result.rowCount !== 1) throw new Error(`denyAsPerson: updated ${result.rowCount} rows`);
+  }
+
+  /** A $89 request for the order (above the automatic limit) that a person then denies. */
+  async function deniedRequest(store: FakeStore, orderId: string, onStore = storeId): Promise<string> {
+    store.orders.set(orderId, delivered(orderId, 8900, '2026-11-15'));
+    const answer = await runRefund(deps(store, onStore), input(Number(orderId), '89.00', newKey()), 'stdio');
+    if (!answer.ok || answer.data.status !== 'pending_approval') throw new Error('expected pending_approval');
+    await denyAsPerson(answer.data.request_id);
+    return answer.data.request_id;
+  }
+
+  beforeAll(() => {
+    const env = parseEnv(readFileSync(resolve(import.meta.dirname, '../.env'), 'utf8'));
+    const forApp = resolveDbSettings(env);
+    const forApprover = resolveDbSettings({
+      ...env,
+      DB_USER: env.DB_APPROVER_USER ?? '',
+      DB_PASSWORD: env.DB_APPROVER_PASSWORD ?? '',
+    });
+    if (!forApp.ok || forApp.settings === null || !forApprover.ok || forApprover.settings === null) {
+      throw new Error('GATEWAY_DB_TEST=1 needs DB_* and DB_APPROVER_USER / DB_APPROVER_PASSWORD in .env');
+    }
+    if (!LOCAL_HOSTS.includes(forApp.settings.host) || !LOCAL_HOSTS.includes(forApprover.settings.host)) {
+      throw new Error('GATEWAY_DB_TEST refuses to run against a database that is not on this machine');
+    }
+    app = createPool(forApp.settings);
+    approver = createPool(forApprover.settings);
+  });
+
+  afterAll(async () => {
+    await app?.end();
+    await approver?.end();
+  });
+
+  it('the two connections are the app role and the approval role', async () => {
+    expect((await app.query('select current_user')).rows[0].current_user).toBe('gateway_app');
+    expect((await approver.query('select current_user')).rows[0].current_user).toBe('gateway_approver');
+  });
+
+  it('after a denial, a new request for the order is rejected for ANY amount, before the store is read', async () => {
+    const store = new FakeStore();
+    const deniedId = await deniedRequest(store, '701');
+    const reads = vi.spyOn(store, 'getOrder');
+    const answer = await runRefund(deps(store), input(701, '1.00', newKey()), 'stdio');
+    expect(answer).toMatchObject({
+      ok: true,
+      data: { status: 'rejected', decision: 'REJECT', reason_code: 'PREVIOUSLY_DENIED', amount: '1.00' },
+    });
+    expect(reads).not.toHaveBeenCalled();
+    expect(store.refundCalls).toBe(0);
+    if (!answer.ok) throw new Error('expected ok');
+    const row = await app.query(
+      'select status, policy_version, expires_at from gateway.action_requests where id = $1',
+      [answer.data.request_id],
+    );
+    expect(row.rows).toEqual([{ status: 'rejected', policy_version: LOADED.approval.policyVersion, expires_at: null }]);
+    const audit = await app.query(
+      'select event_type, outcome, actor, detail from gateway.audit_log where request_id = $1 order by id',
+      [answer.data.request_id],
+    );
+    expect(audit.rows).toEqual([
+      { event_type: 'decision', outcome: null, actor: 'stdio', detail: { step: 'denied-check', deniedRequestId: deniedId } },
+    ]);
+  });
+
+  it('the denied request itself replays as denied (status read back from the database)', async () => {
+    const store = new FakeStore();
+    store.orders.set('702', delivered('702', 8900, '2026-11-15'));
+    const key = newKey();
+    const first = await runRefund(deps(store), input(702, '89.00', key), 'stdio');
+    if (!first.ok) throw new Error('expected ok');
+    await denyAsPerson(first.data.request_id);
+    const again = await runRefund(deps(store), input(702, '89.00', key), 'stdio');
+    expect(again).toMatchObject({
+      ok: true,
+      data: {
+        request_id: first.data.request_id,
+        status: 'denied',
+        decision: 'NEEDS_APPROVAL',
+        replayed: true,
+        next_step: 'A person denied this refund. Do not retry.',
+      },
+    });
+  });
+
+  it('only this order of this store: another order, and the same order id in another store, go on as usual', async () => {
+    const store = new FakeStore();
+    await deniedRequest(store, '703');
+    store.orders.set('704', delivered('704', 1800, '2026-11-13'));
+    const otherOrder = await runRefund(deps(store), input(704, '18.00', newKey()), 'stdio');
+    expect(summary(otherOrder)).toBe('succeeded/WITHIN_AUTO_LIMIT');
+    const otherStore = await runRefund(deps(store, `${storeId}-b`), input(703, '18.00', newKey()), 'stdio');
+    expect(summary(otherStore)).toBe('succeeded/WITHIN_AUTO_LIMIT');
+  });
+
+  it('the cooldown ends: a denial older than the window no longer counts (database clock)', async () => {
+    const store = new FakeStore();
+    const deniedId = await deniedRequest(store, '705');
+    const ask = { storeId, orderId: '705' };
+    expect(await findRecentDenial(app, { ...ask, withinSeconds: 7 * 86_400 })).toEqual({ id: deniedId });
+    await new Promise((done) => setTimeout(done, 1500));
+    expect(await findRecentDenial(app, { ...ask, withinSeconds: 1 })).toBeNull();
+    expect(await findRecentDenial(app, { ...ask, withinSeconds: 60 })).toEqual({ id: deniedId });
+  });
+
+  it('leaves no connection checked out', async () => {
+    expect(app.totalCount).toBe(app.idleCount);
+    expect(approver.totalCount).toBe(approver.idleCount);
   });
 });

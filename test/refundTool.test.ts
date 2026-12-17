@@ -74,6 +74,7 @@ function deps(db: RequestsDb, actor: 'stdio' | 'http' = 'stdio'): RefundToolDeps
     db,
     adapter: ADAPTER,
     policy: loadPolicy().refund,
+    approval: loadPolicy().approval,
     storeId: 'lumio-demo',
     now: () => new Date('2026-11-24T12:00:00Z'),
   };

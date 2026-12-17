@@ -287,7 +287,7 @@ describe.skipIf(!ENABLED)('cancel_order flow on a real Postgres (GATEWAY_DB_TEST
     expect(store.orders.get('306')?.status).toBe('cancelled'); // it did happen in the store
     expect(summary(await cancel(store, '306'))).toBe('CANCEL_PENDING');
     const refund = await runRefund(
-      { db: pool, adapter: store, policy: POLICIES.refund, storeId, now: () => NOW },
+      { db: pool, adapter: store, policy: POLICIES.refund, approval: POLICIES.approval, storeId, now: () => NOW },
       { order_id: 306, amount: '22.00', currency: 'USD', idempotency_key: newKey() },
       'stdio',
     );
@@ -373,7 +373,7 @@ describe.skipIf(!ENABLED)('cancel_order flow on a real Postgres (GATEWAY_DB_TEST
     const [cancelled, refunded] = await Promise.all([
       cancel(store, '313'),
       runRefund(
-        { db: pool, adapter: store, policy: POLICIES.refund, storeId, now: () => NOW },
+        { db: pool, adapter: store, policy: POLICIES.refund, approval: POLICIES.approval, storeId, now: () => NOW },
         { order_id: 313, amount: '22.00', currency: 'USD', idempotency_key: newKey() },
         'stdio',
       ),

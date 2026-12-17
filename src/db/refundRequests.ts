@@ -196,6 +196,32 @@ export async function readByKey(
   return record === null ? null : rowFromDb(record);
 }
 
+// A person's denial of a refund for this order, within the cooldown (database clock). Only "denied" counts:
+// not "expired", and not the rejections this rule itself writes (they never extend the cooldown).
+const SELECT_RECENT_DENIAL = `select id from gateway.action_requests
+  where store_id = $1 and order_id = $2 and action = 'refund' and status = 'denied'
+    and approval_decided_at > now() - $3::int * interval '1 second'
+  order by approval_decided_at desc, id
+  limit 1`;
+
+/** The most recent refund denied by a person for this order within withinSeconds, or null. One SELECT. */
+export async function findRecentDenial(
+  db: RequestsDb,
+  options: Readonly<{ storeId: string; orderId: string; withinSeconds: number }>,
+): Promise<Readonly<{ id: string }> | null> {
+  const { withinSeconds } = options;
+  if (!Number.isSafeInteger(withinSeconds) || withinSeconds <= 0 || withinSeconds > 2_147_483_647) {
+    throw new Error('findRecentDenial: withinSeconds must be a positive integer (int4)');
+  }
+  const result = await db.query(SELECT_RECENT_DENIAL, [options.storeId, options.orderId, withinSeconds]);
+  if (result.rows.length === 0) {
+    return null;
+  }
+  const { id } = singleRow(result.rows, 'findRecentDenial');
+  if (typeof id !== 'string') badColumn('id', 'findRecentDenial');
+  return Object.freeze({ id });
+}
+
 /** One short transaction. A client in an unknown state is destroyed, never returned to the pool. */
 export async function inTransaction<T>(db: RequestsDb, work: (client: PoolClient) => Promise<T>): Promise<T> {
   const client = await db.connect();

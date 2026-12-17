@@ -4,6 +4,7 @@ import {
   cancelPendingRefund,
   claimRefund,
   classifyUniqueViolation,
+  findRecentDenial,
   listPendingRefunds,
   listReconcileCandidates,
   readByKey,
@@ -484,6 +485,58 @@ describe('recordStep: the expiry of a request that waits for a person', () => {
     );
     expect(fake.calls).toEqual([]);
     expect(fake.connects()).toBe(0);
+  });
+});
+
+describe('findRecentDenial', () => {
+  const ASK = { storeId: 'lumio-demo', orderId: '20', withinSeconds: 7 * 86_400 };
+
+  it('one SELECT (no transaction) for this store and order, only denied refunds, by the database clock', async () => {
+    const fake = fakeDb([{ rows: [] }]);
+    await expect(findRecentDenial(fake.db, ASK)).resolves.toBeNull();
+    expect(fake.calls).toHaveLength(1);
+    expect(fake.calls[0]?.via).toBe('pool');
+    expect(fake.calls[0]?.params).toEqual(['lumio-demo', '20', 604_800]);
+    const sql = fake.calls[0]?.sql ?? '';
+    expect(sql).toMatch(/^select id from gateway\.action_requests/);
+    expect(sql).toMatch(/where store_id = \$1 and order_id = \$2 and action = 'refund' and status = 'denied'/);
+    expect(sql).toMatch(/approval_decided_at > now\(\) - \$3::int \* interval '1 second'/);
+    expect(sql).toMatch(/order by approval_decided_at desc, id\s+limit 1$/);
+  });
+
+  it('returns the id of the denied request (frozen)', async () => {
+    const fake = fakeDb([{ rows: [{ id: ID }] }]);
+    const found = await findRecentDenial(fake.db, ASK);
+    expect(found).toEqual({ id: ID });
+    expect(Object.isFrozen(found)).toBe(true);
+  });
+
+  it('an id that is not a string is a bug: throws without the value', async () => {
+    const fake = fakeDb([{ rows: [{ id: 42 }] }]);
+    await expect(findRecentDenial(fake.db, ASK)).rejects.toThrow(
+      new Error('findRecentDenial: unexpected value in column id'),
+    );
+  });
+
+  it.each([
+    ['0', 0],
+    ['negative', -1],
+    ['a fraction', 1.5],
+    ['NaN', Number.NaN],
+    ['above int4', 2_147_483_648],
+  ])('withinSeconds %s -> throws before any query', async (_name, withinSeconds) => {
+    const fake = fakeDb([]);
+    await expect(findRecentDenial(fake.db, { ...ASK, withinSeconds })).rejects.toThrow(
+      'findRecentDenial: withinSeconds must be a positive integer (int4)',
+    );
+    expect(fake.calls).toEqual([]);
+  });
+
+  it('accepts the int4 maximum and 1 second', async () => {
+    const fake = fakeDb([{ rows: [] }, { rows: [] }]);
+    await findRecentDenial(fake.db, { ...ASK, withinSeconds: 2_147_483_647 });
+    await findRecentDenial(fake.db, { ...ASK, withinSeconds: 1 });
+    expect(fake.calls.map((c) => c.params?.[2])).toEqual([2_147_483_647, 1]);
   });
 });
 
