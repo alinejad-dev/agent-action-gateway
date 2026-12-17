@@ -364,7 +364,8 @@ export async function insertAudit(
   db: Pick<Pool, 'query'> | PoolClient,
   tool: string,
   requestId: string,
-  eventType: 'decision' | 'execution' | 'replay',
+  // 'approval' only as gateway_approver (src/db/approvals.ts): the app role's insert policy refuses it.
+  eventType: 'decision' | 'execution' | 'replay' | 'approval',
   outcome: string | null,
   actor: string | null,
   detail: Readonly<Record<string, unknown>>,
