@@ -34,7 +34,8 @@
     "slack-keys:set-app": "tsx src/scripts/set-slack-keys.ts set-app",
     "slack-keys:set-bot": "tsx src/scripts/set-slack-keys.ts set-bot",
     "slack-keys:set-approval": "tsx src/scripts/set-slack-keys.ts set-approval",
-    "slack-keys:check": "tsx src/scripts/set-slack-keys.ts check"
+    "slack-keys:check": "tsx src/scripts/set-slack-keys.ts check",
+    "approvals": "tsx src/scripts/approvals.ts"
   },
   "author": "Ali Nejad",
   "license": "MIT",
