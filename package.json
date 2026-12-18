@@ -52,7 +52,15 @@
   "dependencies": {
     "@modelcontextprotocol/node": "^2.1.2",
     "@modelcontextprotocol/server": "^2.4.0",
+    "@slack/bolt": "5.2.1",
     "pg": "^8.23.1",
     "zod": "^4.6.7"
+  },
+  "overrides": {
+    "@slack/oauth": "4.0.2",
+    "@slack/socket-mode": "3.2.0",
+    "@slack/types": "3.5.0",
+    "@slack/web-api": "8.9.0",
+    "undici": "8.14.1"
   }
 }

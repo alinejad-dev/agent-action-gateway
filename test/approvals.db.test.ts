@@ -19,6 +19,7 @@ import {
   APPROVALS_ACTOR,
   decide,
   expireDue,
+  listFinalMessages,
   listToPost,
   readRequest,
   recordNotApprover,
@@ -104,6 +105,33 @@ describe.skipIf(!ENABLED)('approval process SQL as the real gateway_approver (GA
       throw error;
     } finally {
       client.release();
+    }
+  }
+
+  /** Moves updated_at into the past (same switch-off-the-trigger transaction as expireNow). */
+  async function ageRow(id: string, hours: number): Promise<void> {
+    const client = await admin.connect();
+    try {
+      await client.query('begin');
+      await client.query('alter table gateway.action_requests disable trigger action_requests_before_update');
+      const result = await client.query(
+        'update gateway.action_requests set updated_at = now() - make_interval(hours => $2::int) where id = $1',
+        [id, hours],
+      );
+      await client.query('alter table gateway.action_requests enable trigger action_requests_before_update');
+      await client.query('commit');
+      if (result.rowCount !== 1) throw new Error('ageRow: no such row');
+    } catch (error) {
+      await client.query('rollback');
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  async function withMessage(id: string, storeId: string): Promise<void> {
+    if (!(await saveMessage(approver, { id, storeId, channel: CHANNEL, messageTs: nextTs() }))) {
+      throw new Error('withMessage: not saved');
     }
   }
 
@@ -555,26 +583,130 @@ describe.skipIf(!ENABLED)('approval process SQL as the real gateway_approver (GA
     });
   });
 
+  describe('listFinalMessages', () => {
+    it('lists finished requests that still have a message; never pending, approved or message-less ones', async () => {
+      const store = newStore();
+      const pending = await pendingRequest(store, '80');
+      await withMessage(pending, store);
+      const denied = await pendingRequest(store, '81');
+      await withMessage(denied, store);
+      await decide(approver, click(denied, store, 'deny'));
+      const approved = await pendingRequest(store, '82');
+      await withMessage(approved, store);
+      await decide(approver, click(approved, store, 'approve'));
+      const deniedNoMessage = await pendingRequest(store, '83');
+      await decide(approver, click(deniedNoMessage, store, 'deny'));
+      const expired = await pendingRequest(store, '84');
+      await withMessage(expired, store);
+      await expireNow(expired);
+      await expireDue(approver, { storeId: store, limit: 50 });
+      const other = newStore();
+      const elsewhere = await pendingRequest(other, '85');
+      await withMessage(elsewhere, other);
+      await decide(approver, click(elsewhere, other, 'deny'));
+
+      const rows = await listFinalMessages(approver, { storeId: store, withinHours: 48, limit: 50 });
+      expect(rows.map((row) => [row.id, row.status])).toEqual([
+        [denied, 'denied'],
+        [expired, 'expired'],
+      ]);
+      expect(rows[0]?.slackChannel).toBe(CHANNEL);
+    });
+
+    it('an approved request appears once its refund is recorded (succeeded)', async () => {
+      const store = newStore();
+      const id = await pendingRequest(store, '86');
+      await withMessage(id, store);
+      await decide(approver, click(id, store, 'approve'));
+      await recordStep(approver, {
+        id,
+        expectedStatus: 'approved',
+        change: { status: 'succeeded', ...NEEDS, storeRefundId: '901' },
+        audit: { eventType: 'execution', outcome: 'created', detail: {}, actor: APPROVALS_ACTOR },
+      });
+      const rows = await listFinalMessages(approver, { storeId: store, withinHours: 48, limit: 50 });
+      expect(rows.map((row) => [row.id, row.status, row.storeRefundId])).toEqual([[id, 'succeeded', '901']]);
+    });
+
+    it('only rows changed within the window, oldest change first, at most "limit"', async () => {
+      const store = newStore();
+      const ids: string[] = [];
+      for (const order of ['87', '88', '89']) {
+        const id = await pendingRequest(store, order);
+        await withMessage(id, store);
+        await decide(approver, click(id, store, 'deny'));
+        ids.push(id);
+      }
+      const [old, older, outside] = ids as [string, string, string];
+      await ageRow(old, 10);
+      await ageRow(older, 47);
+      await ageRow(outside, 49);
+      const rows = await listFinalMessages(approver, { storeId: store, withinHours: 48, limit: 50 });
+      expect(rows.map((row) => row.id)).toEqual([older, old]);
+      const one = await listFinalMessages(approver, { storeId: store, withinHours: 48, limit: 1 });
+      expect(one.map((row) => row.id)).toEqual([older]);
+    });
+  });
+
   describe('tryLockStore', () => {
+    const never = (error: Error) => {
+      throw new Error(`onLost must not be called (${error.message})`);
+    };
+
     it('one process per store: a second lock is refused until the first is released', async () => {
       const store = newStore();
-      const first = await tryLockStore(approver, store);
+      const first = await tryLockStore(approver, store, never);
       expect(first).not.toBeNull();
-      expect(await tryLockStore(approver, store)).toBeNull();
+      expect(await tryLockStore(approver, store, never)).toBeNull();
       await first?.release();
       await first?.release(); // twice is fine
-      const again = await tryLockStore(approver, store);
+      const again = await tryLockStore(approver, store, never);
       expect(again).not.toBeNull();
       await again?.release();
     });
 
     it('another store has its own lock', async () => {
-      const a = await tryLockStore(approver, newStore());
-      const b = await tryLockStore(approver, newStore());
+      const a = await tryLockStore(approver, newStore(), never);
+      const b = await tryLockStore(approver, newStore(), never);
       expect(a).not.toBeNull();
       expect(b).not.toBeNull();
       await a?.release();
       await b?.release();
+    });
+
+    it('a terminated lock session calls onLost once, and the lock is free again', async () => {
+      const store = newStore();
+      let reportLost: (error: Error) => void = () => undefined;
+      const lostOnce = new Promise<Error>((resolve) => {
+        reportLost = resolve;
+      });
+      const calls: Error[] = [];
+      const lock = await tryLockStore(approver, store, (error) => {
+        calls.push(error);
+        reportLost(error);
+      });
+      expect(lock).not.toBeNull();
+      // The same role may end its own sessions (as an operator, a restart or the pooler would).
+      const holder = await approver.query(
+        `select pid from pg_locks where locktype = 'advisory' and classid = $1::oid
+           and objid = (hashtext($2)::bigint & 4294967295)::oid and objsubid = 2 and granted`,
+        [7_340_002, store],
+      );
+      expect(holder.rows).toHaveLength(1);
+      const terminated = await approver.query('select pg_terminate_backend($1) as done', [holder.rows[0]?.pid]);
+      expect(terminated.rows[0]?.done).toBe(true);
+      const error = await lostOnce;
+      expect(error.message).toMatch(/terminat/i);
+      await lock?.release(); // nothing left to do
+      expect(calls).toHaveLength(1);
+      // The client hears of the end a moment before the server session has finished and freed its locks.
+      let again = null;
+      for (let attempt = 0; again === null && attempt < 40; attempt += 1) {
+        again = await tryLockStore(approver, store, never);
+        if (again === null) await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      expect(again).not.toBeNull();
+      await again?.release();
     });
   });
 

@@ -310,6 +310,32 @@ export async function expireDue(
   });
 }
 
+// ---- Messages that still show buttons (C1, C2, B12) ----
+
+/** Statuses whose message text never changes again (approved is not one: its refund is still running). */
+export const FINAL_STATUSES = ['succeeded', 'rejected', 'failed', 'unknown', 'denied', 'expired', 'cancelled'] as const;
+
+// A request decided, expired, cancelled or reconciled while the process was busy or stopped still shows its buttons.
+// Every round updates the recent ones again (chat.update is idempotent); the process remembers which status it
+// already showed. unknown is in the list although reconciliation changes it later: the new status is a new update.
+const SELECT_FINAL_MESSAGES = `select ${COLUMNS} from gateway.action_requests
+  where store_id = $1 and action = 'refund' and slack_message_ts is not null
+    and status in (${FINAL_STATUSES.map((status) => `'${status}'`).join(', ')})
+    and updated_at > now() - make_interval(hours => $2::int)
+  order by updated_at, id
+  limit $3`;
+
+/** This store's requests with a message and a final status, changed within the last withinHours, oldest first. */
+export async function listFinalMessages(
+  db: RequestsDb,
+  options: Readonly<{ storeId: string; withinHours: number; limit: number }>,
+): Promise<ApprovalRow[]> {
+  checkLimit(options.withinHours, 168, 'listFinalMessages (withinHours)');
+  checkLimit(options.limit, 100, 'listFinalMessages');
+  const result = await db.query(SELECT_FINAL_MESSAGES, [options.storeId, options.withinHours, options.limit]);
+  return result.rows.map((record) => approvalRowFromDb(record));
+}
+
 // ---- One approval process per store (B5) ----
 
 /** Held for the process's lifetime. release() is safe to call more than once. */
@@ -318,8 +344,14 @@ export type StoreLock = Readonly<{ release: () => Promise<void> }>;
 /**
  * A session-level advisory lock on its own connection: null if another process holds it.
  * Works through Supabase's SESSION pooler (port 5432; a transaction pooler would not keep the lock).
+ * onLost: the lock's connection broke (network, database restart, terminated session). The lock is gone with it,
+ * so a second process could start: the caller must stop. Called at most once, never after release().
  */
-export async function tryLockStore(pool: Pick<Pool, 'connect'>, storeId: string): Promise<StoreLock | null> {
+export async function tryLockStore(
+  pool: Pick<Pool, 'connect'>,
+  storeId: string,
+  onLost: (error: Error) => void,
+): Promise<StoreLock | null> {
   const client: PoolClient = await pool.connect();
   let locked: unknown;
   try {
@@ -336,15 +368,35 @@ export async function tryLockStore(pool: Pick<Pool, 'connect'>, storeId: string)
     client.release();
     return null;
   }
-  let released = false;
+  let finished = false;
+  // A checked-out connection that breaks emits "error" (and "end"); without a listener Node would crash. The
+  // listeners stay on a destroyed connection (it is never reused), so a late second "error" is swallowed too.
+  const lost = (error?: unknown) => {
+    if (finished) {
+      return;
+    }
+    finished = true;
+    const reason = error instanceof Error ? error : new Error('the lock connection closed');
+    client.release(reason); // destroys it
+    onLost(reason);
+  };
+  const onEnd = () => lost();
+  const detach = () => {
+    client.removeListener('error', lost);
+    client.removeListener('end', onEnd);
+  };
+  client.on('error', lost);
+  client.on('end', onEnd);
   return {
     release: async () => {
-      if (released) {
+      if (finished) {
         return;
       }
-      released = true;
+      finished = true;
       try {
         await client.query('select pg_advisory_unlock($1::int, hashtext($2))', [APPROVALS_LOCK_CLASS, storeId]);
+        // Back to the pool: without the lock's listeners.
+        detach();
         client.release();
       } catch (error) {
         // Closing the connection ends the session, which frees the lock as well.

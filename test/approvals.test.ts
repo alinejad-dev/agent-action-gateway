@@ -1,3 +1,4 @@
+import { EventEmitter } from 'node:events';
 import { describe, expect, it } from 'vitest';
 import {
   APPROVALS_ACTOR,
@@ -5,6 +6,8 @@ import {
   approvalRowFromDb,
   decide,
   expireDue,
+  FINAL_STATUSES,
+  listFinalMessages,
   listToPost,
   readRequest,
   recordNotApprover,
@@ -24,6 +27,7 @@ type Answer = { rows?: Record<string, unknown>[]; rowCount?: number } | Error;
 function fakeDb(answers: Answer[]) {
   const calls: Call[] = [];
   const releases: unknown[] = [];
+  const clients: EventEmitter[] = [];
   const query = (via: Call['via']) => async (sql: string, params?: unknown[]) => {
     calls.push({ via, sql, params });
     const answer = answers.shift();
@@ -38,10 +42,18 @@ function fakeDb(answers: Answer[]) {
   };
   const db = {
     query: query('pool'),
-    connect: async () => ({ query: query('client'), release: (destroy?: unknown) => releases.push(destroy) }),
+    connect: async () => {
+      // A real PoolClient is an EventEmitter ("error", "end"): tryLockStore listens on it.
+      const client = Object.assign(new EventEmitter(), {
+        query: query('client'),
+        release: (destroy?: unknown) => releases.push(destroy),
+      });
+      clients.push(client);
+      return client;
+    },
   } as unknown as RequestsDb;
   const sqls = () => calls.map((call) => call.sql.replace(/\s+/g, ' ').trim());
-  return { db, calls, releases, sqls };
+  return { db, calls, releases, clients, sqls };
 }
 
 const ID = 'f6393d45-808f-45f8-96b6-be02b28e3689';
@@ -373,38 +385,150 @@ describe('expireDue', () => {
   });
 });
 
+describe('listFinalMessages', () => {
+  it('reads this store\'s requests with a message and a final status, changed recently, oldest first', async () => {
+    const fake = fakeDb([
+      {
+        rows: [
+          record({
+            status: 'denied',
+            approver: 'U0BB2S2Q456',
+            slack_channel: 'C0CSZHM2K1N',
+            slack_message_ts: '1797491738.000100',
+          }),
+        ],
+      },
+    ]);
+    const rows = await listFinalMessages(fake.db, { storeId: 'lumio-demo', withinHours: 48, limit: 20 });
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.status).toBe('denied');
+    expect(fake.calls[0]?.params).toEqual(['lumio-demo', 48, 20]);
+    expect(fake.calls[0]?.via).toBe('pool');
+    const sql = fake.sqls()[0];
+    expect(sql).toContain("where store_id = $1 and action = 'refund' and slack_message_ts is not null");
+    expect(sql).toContain(
+      "and status in ('succeeded', 'rejected', 'failed', 'unknown', 'denied', 'expired', 'cancelled')",
+    );
+    expect(sql).toContain('and updated_at > now() - make_interval(hours => $2::int)');
+    expect(sql).toContain('order by updated_at, id limit $3');
+  });
+
+  it('the final statuses: everything after a decision except approved (its refund is still running)', () => {
+    expect([...FINAL_STATUSES]).toEqual([
+      'succeeded',
+      'rejected',
+      'failed',
+      'unknown',
+      'denied',
+      'expired',
+      'cancelled',
+    ]);
+  });
+
+  it.each([
+    [{ withinHours: 0, limit: 20 }, 'listFinalMessages (withinHours): limit must be a whole number from 1 to 168'],
+    [{ withinHours: 169, limit: 20 }, 'listFinalMessages (withinHours): limit must be a whole number from 1 to 168'],
+    [{ withinHours: 1.5, limit: 20 }, 'listFinalMessages (withinHours): limit must be a whole number from 1 to 168'],
+    [{ withinHours: 48, limit: 0 }, 'listFinalMessages: limit must be a whole number from 1 to 100'],
+    [{ withinHours: 48, limit: 101 }, 'listFinalMessages: limit must be a whole number from 1 to 100'],
+  ])('refuses %o before any query', async (options, message) => {
+    const fake = fakeDb([]);
+    await expect(listFinalMessages(fake.db, { storeId: 'lumio-demo', ...options })).rejects.toThrow(
+      new Error(message),
+    );
+    expect(fake.calls).toEqual([]);
+  });
+
+  it('accepts the edges 1 and 168 hours', async () => {
+    const fake = fakeDb([{ rows: [] }, { rows: [] }]);
+    await listFinalMessages(fake.db, { storeId: 'lumio-demo', withinHours: 1, limit: 1 });
+    await listFinalMessages(fake.db, { storeId: 'lumio-demo', withinHours: 168, limit: 100 });
+    expect(fake.calls.map((call) => call.params)).toEqual([
+      ['lumio-demo', 1, 1],
+      ['lumio-demo', 168, 100],
+    ]);
+  });
+});
+
 describe('tryLockStore', () => {
+  const never = (error: Error) => {
+    throw new Error(`onLost must not be called (${error.message})`);
+  };
+
   it('locked: keeps the connection until release, then unlocks and returns it (once)', async () => {
     const fake = fakeDb([{ rows: [{ locked: true }] }, { rows: [{ pg_advisory_unlock: true }] }]);
-    const lock = await tryLockStore(fake.db, 'lumio-demo');
+    const lock = await tryLockStore(fake.db, 'lumio-demo', never);
     expect(lock).not.toBeNull();
     expect(fake.calls[0]?.params).toEqual([APPROVALS_LOCK_CLASS, 'lumio-demo']);
     expect(fake.sqls()[0]).toBe('select pg_try_advisory_lock($1::int, hashtext($2)) as locked');
     expect(fake.releases).toEqual([]);
+    expect(fake.clients[0]?.listenerCount('error')).toBe(1);
+    expect(fake.clients[0]?.listenerCount('end')).toBe(1);
     await lock?.release();
     await lock?.release();
     expect(fake.sqls()[1]).toBe('select pg_advisory_unlock($1::int, hashtext($2))');
     expect(fake.calls).toHaveLength(2);
     expect(fake.releases).toEqual([undefined]);
+    // The connection goes back to the pool without the lock's listeners.
+    expect(fake.clients[0]?.listenerCount('error')).toBe(0);
+    expect(fake.clients[0]?.listenerCount('end')).toBe(0);
   });
 
   it('not locked: returns the connection at once and answers null', async () => {
     const fake = fakeDb([{ rows: [{ locked: false }] }]);
-    expect(await tryLockStore(fake.db, 'lumio-demo')).toBeNull();
+    expect(await tryLockStore(fake.db, 'lumio-demo', never)).toBeNull();
     expect(fake.releases).toEqual([undefined]);
+    expect(fake.clients[0]?.listenerCount('error')).toBe(0);
   });
 
   it('a failing lock query destroys the connection and throws', async () => {
     const fake = fakeDb([new Error('connection lost')]);
-    await expect(tryLockStore(fake.db, 'lumio-demo')).rejects.toThrow('connection lost');
+    await expect(tryLockStore(fake.db, 'lumio-demo', never)).rejects.toThrow('connection lost');
     expect(fake.releases).toHaveLength(1);
     expect(fake.releases[0]).toBeInstanceOf(Error);
   });
 
   it('a failing unlock destroys the connection (that frees the lock too) and does not throw', async () => {
     const fake = fakeDb([{ rows: [{ locked: true }] }, new Error('connection lost')]);
-    const lock = await tryLockStore(fake.db, 'lumio-demo');
+    const lock = await tryLockStore(fake.db, 'lumio-demo', never);
     await expect(lock?.release()).resolves.toBeUndefined();
     expect(fake.releases[0]).toBeInstanceOf(Error);
+    // Destroyed, never reused: the listener stays and swallows a late error.
+    fake.clients[0]?.emit('error', new Error('late'));
+  });
+
+  it('an error on the connection during release is not a lost lock', async () => {
+    const fake = fakeDb([{ rows: [{ locked: true }] }, { rows: [{ pg_advisory_unlock: true }] }]);
+    const lost: Error[] = [];
+    const lock = await tryLockStore(fake.db, 'lumio-demo', (error) => lost.push(error));
+    const releasing = lock?.release();
+    fake.clients[0]?.emit('error', new Error('closing'));
+    await releasing;
+    expect(lost).toEqual([]);
+  });
+
+  it('a broken lock connection: onLost once with the error, connection destroyed, release does nothing', async () => {
+    const fake = fakeDb([{ rows: [{ locked: true }] }]);
+    const lost: Error[] = [];
+    const lock = await tryLockStore(fake.db, 'lumio-demo', (error) => lost.push(error));
+    const broken = new Error('terminating connection due to administrator command');
+    fake.clients[0]?.emit('error', broken);
+    fake.clients[0]?.emit('end');
+    fake.clients[0]?.emit('error', new Error('again'));
+    expect(lost).toEqual([broken]);
+    expect(fake.releases).toEqual([broken]);
+    await lock?.release();
+    expect(fake.calls).toHaveLength(1); // no unlock query on a dead connection
+    expect(fake.releases).toHaveLength(1);
+  });
+
+  it('a connection that just ends is a lost lock too', async () => {
+    const fake = fakeDb([{ rows: [{ locked: true }] }]);
+    const lost: Error[] = [];
+    await tryLockStore(fake.db, 'lumio-demo', (error) => lost.push(error));
+    fake.clients[0]?.emit('end');
+    expect(lost.map((error) => error.message)).toEqual(['the lock connection closed']);
+    expect(fake.releases).toHaveLength(1);
+    expect(fake.releases[0]).toBe(lost[0]);
   });
 });
