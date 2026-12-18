@@ -203,12 +203,12 @@ function decisionDetail(order: OrderSnapshot, today: string): Record<string, unk
   };
 }
 
-/** audit_log.outcome of an execution: "created", "rejected:<CODE>" or "unknown". */
-function executionOutcome(result: RefundResult): string {
+/** audit_log.outcome of an execution: "created", "rejected:<CODE>" or "unknown". Shared with the approval process. */
+export function executionOutcome(result: RefundResult): string {
   return result.outcome === 'rejected' ? `rejected:${result.reason}` : result.outcome;
 }
 
-/** What the store recorded, kept as evidence. */
-function executionDetail(result: RefundResult): Record<string, unknown> {
+/** What the store recorded, kept as evidence. Shared with the approval process. */
+export function executionDetail(result: RefundResult): Record<string, unknown> {
   return result.outcome === 'created' ? { storeAmountCents: result.amountCents } : {};
 }
