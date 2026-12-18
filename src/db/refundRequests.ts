@@ -453,7 +453,8 @@ export async function cancelPendingRefund(
 
 // ---- Reconciling requests without a clear store answer (npm run requests:reconcile) ----
 // unknown: the store did not confirm a refund. Old in_progress: the process stopped after the claim.
-// Both lock their order. The script reads the store with the read key only and changes the row with
+// Old approved: a person approved it, but the approval process did not finish it (C3).
+// All three lock their order. The script reads the store with the read key only and changes the row with
 // recordStep (actor RECONCILE_ACTOR); the decision what to change is planReconcile (pure).
 
 /** The audit actor of a change made by the reconcile script. */
@@ -468,7 +469,7 @@ export type ReconcileList = Readonly<{
 const SELECT_OPEN = `select id, order_id, status, decision, reason_code, policy_version, amount_cents, currency,
   updated_at, updated_at < now() - $2::int * interval '1 second' as old
   from gateway.action_requests
-  where store_id = $1 and action = 'refund' and status in ('unknown', 'in_progress')
+  where store_id = $1 and action = 'refund' and status in ('unknown', 'in_progress', 'approved')
   order by updated_at, id`;
 
 function candidateFromDb(record: Readonly<Record<string, unknown>>): ReconcileCandidate {
@@ -476,7 +477,7 @@ function candidateFromDb(record: Readonly<Record<string, unknown>>): ReconcileCa
   const { id, order_id, status, decision, reason_code, policy_version, amount_cents, currency, updated_at } = record;
   if (typeof id !== 'string') badColumn('id', WHERE);
   if (typeof order_id !== 'string') badColumn('order_id', WHERE);
-  if (status !== 'unknown' && status !== 'in_progress') badColumn('status', WHERE);
+  if (status !== 'unknown' && status !== 'in_progress' && status !== 'approved') badColumn('status', WHERE);
   if (decision !== null && !DECISIONS.includes(decision as Decision)) badColumn('decision', WHERE);
   if (reason_code !== null && typeof reason_code !== 'string') badColumn('reason_code', WHERE);
   if (policy_version !== null && typeof policy_version !== 'string') badColumn('policy_version', WHERE);
@@ -498,7 +499,7 @@ function candidateFromDb(record: Readonly<Record<string, unknown>>): ReconcileCa
   });
 }
 
-/** This store's open refund requests that are unknown or in_progress: the old ones, and how many are recent. */
+/** This store's unknown, in_progress or approved refund requests: the old ones, and how many are recent. */
 export async function listReconcileCandidates(
   db: RequestsDb,
   options: Readonly<{ storeId: string; minAgeSeconds: number }>,

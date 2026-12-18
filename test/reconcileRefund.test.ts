@@ -137,6 +137,61 @@ describe('planReconcile: in_progress without a decision (interrupted before the 
   });
 });
 
+describe('planReconcile: approved by a person, never finished by the approval process (C3)', () => {
+  const APPROVED = candidate({
+    status: 'approved',
+    decision: 'NEEDS_APPROVAL',
+    reasonCode: 'ABOVE_AUTO_LIMIT',
+    amountCents: 8900,
+  });
+
+  it('found -> succeeded, the decision and reason stay the person-approved ones', () => {
+    expect(planReconcile(APPROVED, { outcome: 'found', storeRefundId: '41', amountCents: 8900 })).toEqual({
+      kind: 'apply',
+      change: {
+        status: 'succeeded',
+        decision: 'NEEDS_APPROVAL',
+        reasonCode: 'ABOVE_AUTO_LIMIT',
+        policyVersion: VERSION,
+        storeRefundId: '41',
+      },
+      outcome: 'reconciled:found',
+      detail: { step: 'reconcile', from: 'approved', storeAmountCents: 8900 },
+      warning: null,
+    });
+  });
+
+  it('absent -> failed NOT_IN_STORE: nothing was refunded', () => {
+    expect(planReconcile(APPROVED, ABSENT)).toEqual({
+      kind: 'apply',
+      change: {
+        status: 'failed',
+        decision: 'NEEDS_APPROVAL',
+        reasonCode: 'NOT_IN_STORE',
+        policyVersion: VERSION,
+        storeRefundId: null,
+      },
+      outcome: 'reconciled:absent',
+      detail: { step: 'reconcile', from: 'approved' },
+      warning: null,
+    });
+  });
+
+  it('duplicate -> alert, unknown -> later (nothing changes)', () => {
+    expect(planReconcile(APPROVED, DUPLICATE).kind).toBe('alert');
+    expect(planReconcile(APPROVED, UNKNOWN).kind).toBe('later');
+  });
+
+  it.each([FOUND, ABSENT])('approved with another decision cannot exist -> throws (%o)', (store) => {
+    expect(() => planReconcile(candidate({ status: 'approved' }), store)).toThrow(
+      new Error(`planReconcile: request ${ID} is approved with decision AUTO_APPROVE`),
+    );
+    expect(() => planReconcile(candidate({ status: 'approved', decision: null, reasonCode: null }), store)).toThrow(
+      new Error(`planReconcile: request ${ID} is approved without a decision`),
+    );
+  });
+});
+
 describe('planReconcile: rows that cannot be open (our bug) throw for every store answer', () => {
   const cases: [string, ReconcileCandidate, string][] = [
     ['open with REJECT', candidate({ decision: 'REJECT', reasonCode: 'NOT_PAID' }), 'is open with decision REJECT'],

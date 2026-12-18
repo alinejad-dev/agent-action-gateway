@@ -805,11 +805,35 @@ describe('listReconcileCandidates', () => {
       'select id, order_id, status, decision, reason_code, policy_version, amount_cents, currency,\n' +
         "  updated_at, updated_at < now() - $2::int * interval '1 second' as old\n" +
         '  from gateway.action_requests\n' +
-        "  where store_id = $1 and action = 'refund' and status in ('unknown', 'in_progress')\n" +
+        "  where store_id = $1 and action = 'refund' and status in ('unknown', 'in_progress', 'approved')\n" +
         '  order by updated_at, id',
     );
     expect(fake.calls[0]?.params).toEqual(['lumio-demo', 900]);
     expect(fake.connects()).toBe(0);
+  });
+
+  it('an approved row a person approved but nobody finished (C3) is a candidate too', async () => {
+    const approved = openDbRow({
+      status: 'approved',
+      decision: 'NEEDS_APPROVAL',
+      reason_code: 'ABOVE_AUTO_LIMIT',
+      amount_cents: 8900,
+    });
+    const fake = fakeDb([{ rows: [approved] }]);
+    const list = await listReconcileCandidates(fake.db, { storeId: 'lumio-demo', minAgeSeconds: 900 });
+    expect(list.candidates).toEqual([
+      {
+        id: ID,
+        orderId: '20',
+        status: 'approved',
+        decision: 'NEEDS_APPROVAL',
+        reasonCode: 'ABOVE_AUTO_LIMIT',
+        policyVersion: '2026-11-24.2+2bbc3f6d69fc',
+        amountCents: 8900,
+        currency: 'USD',
+        updatedAt: UPDATED_AT,
+      },
+    ]);
   });
 
   it('nothing open -> no candidates, recent 0', async () => {

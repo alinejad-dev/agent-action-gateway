@@ -10,8 +10,9 @@ import { createStoreAdapter, storeAdapterOptions } from '../store/factory.js';
 import { formatCents } from '../woo/money.js';
 
 // Finishes this store's refund and cancel requests that never got a clear store answer, after "yes":
-// unknown (the store did not confirm) and in_progress (the process stopped), once they are older than
-// the safe delay. Reads the store with the read key only (this script cannot change the store):
+// unknown (the store did not confirm), in_progress (the process stopped) and, for refunds, approved (a person
+// approved it, but the approval process did not finish it), once they are older than the safe delay.
+// Reads the store with the read key only (this script cannot change the store):
 // a refund is looked up by its request id (found -> succeeded, absent -> failed), a cancel by the order's
 // status (cancelled -> succeeded, still cancellable -> failed); anything unclear -> unchanged.
 // Each change is saved in its own transaction together with its audit entry (actor script:reconcile).

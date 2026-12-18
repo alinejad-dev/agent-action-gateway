@@ -14,6 +14,7 @@ import pg, { type Pool } from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { cancelRequestHash } from '../src/actions/cancelInput.js';
 import { refundRequestHash } from '../src/actions/refundInput.js';
+import { planReconcile, SAFE_DELAY_SECONDS } from '../src/actions/reconcileRefund.js';
 import { planAfterApproval, rowAfterApprovedRefund } from '../src/approvals/recheck.js';
 import {
   APPROVALS_ACTOR,
@@ -29,7 +30,7 @@ import {
 } from '../src/db/approvals.js';
 import { claimCancel } from '../src/db/cancelRequests.js';
 import { createPool, poolOptions, resolveDbSettings, type DbSettings } from '../src/db/dbSettings.js';
-import { claimRefund, recordStep } from '../src/db/refundRequests.js';
+import { claimRefund, listReconcileCandidates, RECONCILE_ACTOR, recordStep } from '../src/db/refundRequests.js';
 import type { RefundPolicy } from '../src/policy/policyFile.js';
 
 const ENABLED = process.env.GATEWAY_DB_TEST === '1';
@@ -707,6 +708,62 @@ describe.skipIf(!ENABLED)('approval process SQL as the real gateway_approver (GA
       }
       expect(again).not.toBeNull();
       await again?.release();
+    });
+  });
+
+  describe('reconcile takes an approved request nobody finished (C3), as the app role', () => {
+    async function approvedAndOld(store: string, orderId: string): Promise<string> {
+      const id = await pendingRequest(store, orderId);
+      const result = await decide(approver, click(id, store, 'approve'));
+      if (result.outcome !== 'decided') throw new Error('expected decided');
+      await ageRow(id, 1);
+      return id;
+    }
+
+    it('listed after the safe delay only; absent in the store -> failed NOT_IN_STORE, audited', async () => {
+      const store = newStore();
+      const old = await approvedAndOld(store, '90');
+      const young = await pendingRequest(store, '91');
+      await decide(approver, click(young, store, 'approve'));
+      const list = await listReconcileCandidates(app, { storeId: store, minAgeSeconds: SAFE_DELAY_SECONDS });
+      expect(list.recent).toBe(1);
+      expect(list.candidates.map((c) => [c.id, c.status, c.decision, c.reasonCode])).toEqual([
+        [old, 'approved', 'NEEDS_APPROVAL', 'ABOVE_AUTO_LIMIT'],
+      ]);
+      const plan = planReconcile(list.candidates[0] as (typeof list.candidates)[number], { outcome: 'absent' });
+      if (plan.kind !== 'apply') throw new Error('expected apply');
+      const saved = await recordStep(app, {
+        id: old,
+        expectedStatus: 'approved',
+        change: plan.change,
+        audit: { eventType: 'execution', outcome: plan.outcome, detail: plan.detail, actor: RECONCILE_ACTOR },
+      });
+      expect(saved).toMatchObject({ status: 'failed', decision: 'NEEDS_APPROVAL', reasonCode: 'NOT_IN_STORE' });
+      expect((await auditRows(old)).at(-1)).toMatchObject({
+        event_type: 'execution',
+        outcome: 'reconciled:absent',
+        actor: 'script:reconcile',
+        detail: { step: 'reconcile', from: 'approved' },
+      });
+      // The order is free again for a new request.
+      await expect(pendingRequest(store, '90')).resolves.toMatch(/^[0-9a-f-]{36}$/);
+    });
+
+    it('found in the store -> succeeded with the store refund id', async () => {
+      const store = newStore();
+      const id = await approvedAndOld(store, '92');
+      const [candidate] = (await listReconcileCandidates(app, { storeId: store, minAgeSeconds: 900 })).candidates;
+      if (candidate === undefined) throw new Error('expected a candidate');
+      const plan = planReconcile(candidate, { outcome: 'found', storeRefundId: '77', amountCents: 8900 });
+      if (plan.kind !== 'apply') throw new Error('expected apply');
+      await recordStep(app, {
+        id,
+        expectedStatus: 'approved',
+        change: plan.change,
+        audit: { eventType: 'execution', outcome: plan.outcome, detail: plan.detail, actor: RECONCILE_ACTOR },
+      });
+      expect(await rawRow(id)).toMatchObject({ status: 'succeeded', approver: APPROVER });
+      expect((await auditRows(id)).at(-1)).toMatchObject({ outcome: 'reconciled:found', store_refund_id: '77' });
     });
   });
 

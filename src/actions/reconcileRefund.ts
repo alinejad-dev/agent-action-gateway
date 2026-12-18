@@ -7,11 +7,14 @@ import type { Decision, RowChange } from './refundAnswer.js';
 /** Rows younger than this are left alone: their request may still be running (store timeout is 10 s). */
 export const SAFE_DELAY_SECONDS = 900;
 
-/** One open refund request older than the safe delay, as the database layer reads it. No customer data. */
+/**
+ * One open refund request older than the safe delay, as the database layer reads it. No customer data.
+ * approved: a person approved it, but the approval process did not finish it (stopped, or saving failed).
+ */
 export type ReconcileCandidate = Readonly<{
   id: string;
   orderId: string;
-  status: 'unknown' | 'in_progress';
+  status: 'unknown' | 'in_progress' | 'approved';
   decision: Decision | null;
   reasonCode: string | null;
   policyVersion: string | null;
@@ -105,6 +108,10 @@ function isExecuted(candidate: ReconcileCandidate): Decision | null {
   }
   if (decision === null && status !== 'in_progress') {
     throw new Error(`planReconcile: request ${id} is ${status} without a decision`);
+  }
+  // Only a person's approval leads to "approved" (constraint decided_means_needs_approval in migration 002).
+  if (status === 'approved' && decision !== 'NEEDS_APPROVAL') {
+    throw new Error(`planReconcile: request ${id} is approved with decision ${decision}`);
   }
   return decision;
 }
