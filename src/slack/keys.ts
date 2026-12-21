@@ -1,7 +1,7 @@
 // Rules for the Slack settings of the approval process (Slack app in Socket Mode). Pure functions
 // (no .env, no network), unit-tested. Messages name the variable and the rule, never a token.
-// Used by src/scripts/set-slack-keys.ts. The MCP server never reads these values: only the approval
-// process will (Phase 3, not built yet).
+// Used by src/scripts/set-slack-keys.ts and the approval process (src/approvals/, npm run approvals).
+// The MCP server never reads these values.
 
 export type SlackToken = 'app' | 'bot';
 export type SlackSettings = {

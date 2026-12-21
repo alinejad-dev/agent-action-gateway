@@ -33,7 +33,7 @@ const projectRoot = fileURLToPath(new URL('../../', import.meta.url));
 const envPath = resolve(projectRoot, '.env');
 
 const PROMPT_ATTEMPTS = 3;
-const NOT_SERVER = 'Note: the MCP server never reads these values; only the approval process will (not built yet).';
+const NOT_SERVER = 'Note: the MCP server never reads these values; only the approval process (npm run approvals) does.';
 
 class ScriptError extends Error {}
 
