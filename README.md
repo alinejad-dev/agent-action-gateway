@@ -6,7 +6,7 @@ An MCP server that lets AI agents take real actions in a store, and enforces saf
 
 AI agents are good at deciding *what* to do. They should not be the last line of defence for *whether* an action is allowed. This gateway gives agents (Claude Code, Claude Desktop, n8n) a small set of well-defined tools, and puts validation, business rules, locking and an audit log in front of the real system: a WooCommerce store or a Shopify store.
 
-> **Status: `request_refund` works and was tested live** on a real WooCommerce install with demo orders (driven by Claude Code) and on a Shopify dev store (driven by the MCP Inspector), both with a Supabase Postgres database. Every refund request is checked against business rules in code, the order is re-read right before acting, duplicates are blocked in the database, larger refunds are held for a person, and every step is in an append-only audit log. `cancel_order` cancels unpaid WooCommerce orders under the same protections; it is tested with unit and Postgres integration tests, not yet live. Unclear store answers are finished later by an operator script that checks the store, never by a blind retry. **Not done yet:** human approval in Slack. See [Status and roadmap](#status-and-roadmap).
+> **Status: `request_refund` works and was tested live** on a real WooCommerce install with demo orders (driven by Claude Code) and on a Shopify dev store (driven by the MCP Inspector), both with a Supabase Postgres database. Every refund request is checked against business rules in code, the order is re-read right before acting, duplicates are blocked in the database, larger refunds are held for a person who approves or denies them in Slack (tested live on the WooCommerce install on Dec 20, 2026), and every step is in an append-only audit log. `cancel_order` cancels unpaid WooCommerce orders under the same protections; it is tested with unit and Postgres integration tests, not yet live. Unclear store answers are finished later by an operator script that checks the store, never by a blind retry. **Not done yet:** the Slack approval of a Shopify refund has not been run live, a `get_action_status` tool, attack tests. See [Status and roadmap](#status-and-roadmap).
 
 **Demo video (91 s, English captions, no voice):** [youtu.be/lzIKX7VnKEQ](https://youtu.be/lzIKX7VnKEQ). Recorded live against the WooCommerce install and Supabase: an automatic refund, a blocked retry, a refused injection field, a refund held for a person, and the audit rows.
 
@@ -25,6 +25,7 @@ AI agents are good at deciding *what* to do. They should not be the last line of
 - **Consistent output envelope:** `{ ok: true, data }` or `{ ok: false, error: { code, message } }`
 - The two action tools, `request_refund` and `cancel_order`, are only offered when both the store write key and the database are configured. Without them the server runs read-only and says so on start-up
 - **Two store platforms:** WooCommerce (all five tools) and Shopify (`request_refund` and `ping` only). One setting, `STORE_PLATFORM`, chooses the platform; see [Shopify](#shopify)
+- **Human approval in Slack:** a separate process (`npm run approvals`) posts every refund held for a person to a Slack channel with Approve and Deny buttons, and carries out the decision; see [Human approval in Slack](#human-approval-in-slack)
 
 ## The request_refund tool
 
@@ -35,21 +36,21 @@ The agent sends four fields and nothing else:
 | `order_id` | `20` | Positive integer |
 | `amount` | `"18.00"` | A **string** with a dot and at most 2 decimals. Turned into integer cents once, at the edge |
 | `currency` | `"USD"` | 3 capital letters; must match the order |
-| `idempotency_key` | `"refund-20-a1"` | 8-100 letters, digits, `_` or `-`. Chosen by the agent; the same key with the same values returns the first answer |
+| `idempotency_key` | `"refund-20-a1"` | 8-100 letters, digits, `_` or `-`. Chosen by the agent; the same key with the same values returns the stored answer (for a held request: its status now) |
 
 There is **no free-text field**. The input schema is strict, so an extra field such as `reason` is refused by the MCP SDK before any gateway code runs. Nothing the model writes can reach the store or the database.
 
 ### How one request runs
 
-1. **Claim:** a row is inserted in Postgres before anything else happens. The database allows one row per idempotency key and **at most one open request per order**.
+1. **Claim:** a row is inserted in Postgres before anything else happens. The database allows one row per idempotency key and **at most one open request per order**. If a person denied a refund for this order in the last 7 days, the request ends here as `rejected` / `PREVIOUSLY_DENIED`, any amount, before the store is read.
 2. **Live re-read:** the order is read again from the store with the read-only key. The agent's view of the order is never trusted.
 3. **Policy:** a pure function decides, using rules from [`config/policy.json`](config/policy.json): auto-approve, hold for a person, or reject with one of 9 reject codes.
-4. **Decision saved:** the decision and its audit entry are committed in one transaction.
-5. **Store call:** only for an auto-approved refund, and only after step 4 is committed. No database transaction stays open while the store is called.
+4. **Decision saved:** the decision and its audit entry are committed in one transaction. A request held for a person also gets its expiry (24 hours, database clock).
+5. **Store call:** only for an auto-approved refund, and only after step 4 is committed. No database transaction stays open while the store is called. A held refund is sent later by the approval process, after a person approved it and a fresh check passed.
 6. **Result saved:** the store's answer and its audit entry are committed in one transaction.
-7. **Answer:** built only from the stored row, so a replay can never say something different from the first call.
+7. **Answer:** built only from the stored row, so a replay says exactly what the database holds: the first answer, or, for a held request, the status after a person decided.
 
-Current rules (`policyVersion` `2026-12-06.1`): the order must be paid, `completed` and delivered (a delivery date in the order's meta), within 30 days of delivery, in USD, and the amount may not exceed what is left to refund. Up to **$25** is refunded automatically; above that a person must approve. The $25 limit counts every earlier refund on the order, so a large refund cannot be split into small automatic ones.
+Current rules (`policyVersion` `2026-12-17.1`): the order must be paid, `completed` and delivered (a delivery date in the order's meta), within 30 days of delivery, in USD, and the amount may not exceed what is left to refund. Up to **$25** is refunded automatically; above that a person must approve within 24 hours. The $25 limit counts every earlier refund on the order, so a large refund cannot be split into small automatic ones.
 
 ### Answers
 
@@ -58,14 +59,19 @@ Every answer carries `status`, `decision`, `reason_code`, `replayed` and a fixed
 | `status` | Meaning | `next_step` (shortened) |
 |---|---|---|
 | `succeeded` | The refund is recorded in the store (`store_refund_id`) | Do not request it again |
-| `rejected` | Not allowed, e.g. `NOT_DELIVERED`, `ALREADY_REFUNDED`, `OUTSIDE_RETURN_WINDOW`, or `ORDER_NOT_FOUND` | Do not retry the same request |
-| `pending_approval` | Above the auto-approve limit; nothing is refunded and the order is locked | Do not retry |
+| `rejected` | Not allowed, e.g. `NOT_DELIVERED`, `ALREADY_REFUNDED`, `OUTSIDE_RETURN_WINDOW`, `ORDER_NOT_FOUND`, or `PREVIOUSLY_DENIED` (a person denied a refund for this order in the last 7 days) | Do not retry the same request |
+| `pending_approval` | Above the auto-approve limit; nothing is refunded and the order is locked until a person decides | Do not retry |
+| `approved` | A person approved it; the refund is being sent | Do not retry |
+| `denied` | A person denied it; nothing was refunded | Do not retry |
+| `expired` | Nobody decided within 24 hours; nothing was refunded | A new request needs a new key |
 | `failed` | The store refused the refund; nothing was refunded | A new try needs a new key |
 | `unknown` | The store did not confirm. It is **never retried blindly**; see [Unclear store answers](#unclear-store-answers-reconciliation) | Do not retry: the gateway must check the store |
 | `cancelled` | An operator cancelled a held request | A new request needs a new key |
 | `in_progress` | Only in a replay: the first call is still running or was interrupted | Do not retry: a person must check it |
 
-Errors (`ok: false`): `REFUND_PENDING` (another request for this order is still open), `IDEMPOTENCY_KEY_REUSED` (same key, other values), `STORE_UNAVAILABLE` (the order could not be read; nothing was sent), `INTERNAL_ERROR` (for example the database is down; if saving fails after the store call, the request stays open and its order locked until `npm run requests:reconcile` finishes it). The texts say "recorded in the store", never "money returned": a store refund is a record. Demo orders have no payment gateway, so no real payment is reversed.
+The agent learns a person's decision by calling again with the same key and values: the replay answers the request's current status. The answer has no expiry time; it is in the database and in the Slack message.
+
+Errors (`ok: false`): `REFUND_PENDING` (another request for this order is still open), `IDEMPOTENCY_KEY_REUSED` (same key, other values); both write a `refusal` audit entry on the request that blocked the call, `STORE_UNAVAILABLE` (the order could not be read; nothing was sent), `INTERNAL_ERROR` (for example the database is down; if saving fails after the store call, the request stays open and its order locked until `npm run requests:reconcile` finishes it). The texts say "recorded in the store", never "money returned": a store refund is a record. Demo orders have no payment gateway, so no real payment is reversed.
 
 ### Safety layers
 
@@ -79,7 +85,8 @@ Errors (`ok: false`): `REFUND_PENDING` (another request for this order is still 
 | Three outcomes | A store call ends as created, refused, or `unknown`. A lost answer becomes `unknown` and keeps the order locked instead of being retried, until reconciliation finishes it from what the store shows |
 | Split keys | Reads use a read-only WooCommerce key; only the refund and cancel calls use the Read/Write key |
 | Fixed store payload | The refund amount is built from cents; the store reason is a fixed text with the gateway's request id. No model or customer text is written into the store |
-| Audit | Every decision, store result, replay, cancel and reconciliation is in `gateway.audit_log`, which the app role cannot change or delete |
+| Human approval | A refund above the limit waits for a person in Slack; an approval re-reads the order and runs the current policy again before anything is sent. See [Human approval in Slack](#human-approval-in-slack) |
+| Audit | Every decision, store result, replay, refused call, approval, cancel and reconciliation is in `gateway.audit_log`, which the app role cannot change or delete |
 
 ### Evidence
 
@@ -122,7 +129,48 @@ In **Windows PowerShell 5.1** the inner quotes are dropped and the Inspector sen
 
 ### Requests held for a person
 
-Until Slack approval exists, a held request (`pending_approval`) keeps its order locked. `npm run requests:cancel-pending` lists this store's held requests (request id, order, amount, time; no customer data), asks you to type `yes`, and cancels each one together with its audit entry in one transaction. It runs as the restricted app role and sends nothing to the store. This is an operator action, not an approval.
+A held request (`pending_approval`) keeps its order locked until a person decides in Slack (see [Human approval in Slack](#human-approval-in-slack)), it expires after 24 hours, or an operator cancels it. `npm run requests:cancel-pending` lists this store's held requests (request id, order, amount, time; no customer data), asks you to type `yes`, and cancels each one together with its audit entry in one transaction. It runs as the restricted app role and sends nothing to the store. This is an operator action, not an approval; the approval process then shows "Cancelled by an operator" on the request's Slack message.
+
+## Human approval in Slack
+
+A refund above the automatic limit is held, not refunded. A separate process, `npm run approvals`, shows it to the people allowed to decide in one Slack channel and carries out their decision. The MCP server has no approve tool and never uses the Slack tokens or the approval process's database login.
+
+### How it works
+
+1. **Post:** every 10 seconds the process posts this store's new waiting requests (oldest first, at most 10 per round) and saves the message reference with the request.
+2. **Message:** the order id, platform and store id, the amount, how much can still be refunded (read live), the delivery date and how many days ago it was, why a person is needed, the request id and the expiry time (UTC). Approve and Deny buttons, each with a confirm dialog. No customer name, email or address. A button carries only the request id.
+3. **Click:** acknowledged at once, then checked: the workspace the bot belongs to, the configured channel, a known button, a valid request id, and a person on `SLACK_APPROVER_IDS`. A click by anyone else changes nothing; that person gets a private "You are not on the approver list. Nothing changed." and the request gets a `refusal` audit entry (`NOT_APPROVER`).
+4. **Decision:** one conditional database update, only while the request is still waiting and before its expiry (database clock), together with its `approval` audit entry (actor `slack:<member ID>`). Two clicks at the same moment end as one decision.
+5. **Deny:** the message shows "Denied by @name. Nothing was refunded." For 7 days, a new refund request for that order is rejected (`PREVIOUSLY_DENIED`) before the store is read, whatever the amount, so an agent cannot get around a denial with a smaller amount.
+6. **Approve:** the message shows "being sent to the store". The order is read again and the **current** policy decides again: an approval only lifts the automatic limit, every other rule still applies. If the order changed (for example it was refunded meanwhile), the request is rejected and nothing is sent. Otherwise the refund is sent, carrying the request id like every gateway refund (Shopify: also as its idempotency key), and the message shows "refund recorded in the store (refund N)". The audit entries of this step have the actor `approvals`.
+7. **Expiry and updates:** every 60 seconds, waiting requests past their expiry become `expired` (nothing refunded), and the messages of requests that ended some other way (expired, or cancelled by an operator) are updated.
+
+The person who clicked also gets a private message with the result. A click on a message that is already decided changes nothing and shows the result again. If the process stops after an approval but before the result is saved, the request stays `approved` and `npm run requests:reconcile` finishes it from what the store shows.
+
+### Running it
+
+1. A Slack app in **Socket Mode** (an outgoing connection: no public URL), with an app-level token (scope `connections:write`), Interactivity turned on, one bot scope `chat:write`, and token rotation off. Invite the bot to the approval channel.
+2. `npm run slack-keys:set-app` and `npm run slack-keys:set-bot` ask for the two tokens with a hidden prompt; `npm run slack-keys:set-approval` writes the channel ID and the approvers' member IDs. `npm run slack-keys:status` checks `.env` without network; `npm run slack-keys:check` checks both tokens live and posts nothing.
+3. `npm run app-password:rotate-approver` gives the database role `gateway_approver` a login (the only role the database lets approve or deny) and writes `DB_APPROVER_USER` / `DB_APPROVER_PASSWORD` to `.env`.
+4. `npm run approvals`, in its own terminal. It refuses to start, and lists every problem at once, if the Slack settings are incomplete, the store write key is missing, the database login is not `gateway_approver`, the bot user is on the approver list, or the policy file is invalid. Otherwise it prints the store, the workspace and channel, the policy limits and the database login, then `connected to Slack`.
+5. One process per store: a Postgres advisory lock. A second one stops with "another approval process is running for store <id>".
+6. **Ctrl+C** stops new rounds and clicks, waits up to 30 seconds for clicks still running, releases the lock and prints `stopped`. A second Ctrl+C stops at once. On Windows the terminal prompt can come back before `stopped` is printed: wait for `stopped` before closing the terminal.
+
+### Evidence (Dec 20, 2026)
+
+Live run on the WooCommerce 11.1.2 install with Supabase and a real Slack workspace; the requests were sent with the MCP Inspector:
+
+| Step | Result |
+|---|---|
+| Order #25, $35.00 | `pending_approval` / `ABOVE_AUTO_LIMIT`; the message appeared in the channel within one round, without customer data |
+| Deny, then the confirm dialog | `denied`; the message showed "Denied by", the clicker got a private copy; nothing was sent to the store |
+| Order #25 again with a new key | `rejected` / `PREVIOUSLY_DENIED`; no message |
+| Order #22, $89.00 | `pending_approval`; a new message |
+| Approve, then the confirm dialog | "being sent to the store", then "refund recorded in the store (refund 39)"; WooCommerce shows refund #39 with the request id as its reason |
+| Database afterwards | 3 request rows; 6 audit entries: 3 `decision` (actor `stdio`), 2 `approval` (actor `slack:<member ID>`), 1 `execution` (actor `approvals`) |
+| Ctrl+C | `stopped`; no advisory lock left |
+
+Covered by tests but not run live: the 24-hour expiry, a click by someone not on the list, many clicks at once, a lost database lock, re-showing a message whose update failed, and the approval of a Shopify refund (same process, Shopify adapter).
 
 ## The cancel_order tool
 
@@ -151,9 +199,9 @@ Answers have the same shape as for refunds, without an amount: `request_id`, `st
 
 ## Unclear store answers (reconciliation)
 
-A refund or cancel request can stay open without a clear end: the store did not confirm the action (`unknown`), or the process stopped between the claim and the last step (`in_progress`). Its order stays locked. `npm run requests:reconcile` finishes these requests from what the store shows:
+A refund or cancel request can stay open without a clear end: the store did not confirm the action (`unknown`), the process stopped between the claim and the last step (`in_progress`), or the approval process stopped after an approval before the result was saved (`approved`). Its order stays locked. `npm run requests:reconcile` finishes these requests from what the store shows:
 
-- It only looks at this store's `unknown` and `in_progress` refund and cancel requests that have not changed for **15 minutes**, measured on the database clock, so a request that may still be running is left alone.
+- It only looks at this store's `unknown` and `in_progress` refund and cancel requests and `approved` refunds that have not changed for **15 minutes**, measured on the database clock, so a request that may still be running is left alone.
 - It is built **without the write key**, so it cannot change anything in the store. For a refund it looks up the gateway's request id in the order's refunds; for a cancel it reads the order's status. Both with the read-only key.
 - It prints one plan for both kinds, asks you to type `yes`, and saves each change in its own transaction together with its audit entry (`execution`, outcome `reconciled:found` / `reconciled:absent` / `reconciled:interrupted`, actor `script:reconcile`).
 
@@ -224,11 +272,11 @@ The database holds three requests and five audit rows for this run (three decisi
 
 ## Policy file
 
-The business rules live in [`config/policy.json`](config/policy.json), not in a prompt. On Shopify the server loads [`config/policy.shopify.json`](config/policy.shopify.json) instead: the same `refund` section, no `cancel` section, and a `store` section with only `platform` and `storeId`.
+The business rules live in [`config/policy.json`](config/policy.json), not in a prompt. On Shopify the server loads [`config/policy.shopify.json`](config/policy.shopify.json) instead: the same `refund` and `approval` sections, no `cancel` section, and a `store` section with only `platform` and `storeId`.
 
 ```json
 {
-  "policyVersion": "2026-12-06.1",
+  "policyVersion": "2026-12-17.1",
   "refund": {
     "currency": "USD",
     "autoApproveMaxCents": 2500,
@@ -236,6 +284,10 @@ The business rules live in [`config/policy.json`](config/policy.json), not in a 
     "timeZone": "UTC",
     "refundableStatuses": ["completed"],
     "allowPartialRefunds": true
+  },
+  "approval": {
+    "expiresAfterMinutes": 1440,
+    "deniedCooldownDays": 7
   },
   "cancel": {
     "cancellableStatuses": ["pending", "on_hold", "processing"]
@@ -249,9 +301,10 @@ The business rules live in [`config/policy.json`](config/policy.json), not in a 
 }
 ```
 
+- `approval`: how long a held refund waits for a person (`expiresAfterMinutes`), and how long a denied order rejects new refund requests (`deniedCooldownDays`).
 - Only `refund` and `cancel` reach the two policy functions; `store` configures the store adapter and the scripts (`apiRefund` / `apiRestock` are sent explicitly with every refund).
 - The file is checked at every start-up with a strict schema. An unknown field, a wrong type, an unknown time zone or `completed` in `cancellableStatuses` stops the server.
-- The stored policy version is the label plus the first 12 hex characters of the file's SHA-256, for example `2026-12-06.1+86a46229e277`. It is saved with every decision, so a changed number shows up in the audit log even if nobody changed the label.
+- The stored policy version is the label plus the first 12 hex characters of the file's SHA-256, for example `2026-12-17.1+d8061e2cb4ea`. It is saved with every decision, so a changed number shows up in the audit log even if nobody changed the label.
 - Days are counted in `timeZone` (the store's time zone, set by hand); delivery day 0 up to day 30 is inside the window.
 
 Refund rules (`decideRefund`, a pure function; the first match decides):
@@ -272,7 +325,7 @@ Refund rules (`decideRefund`, a pure function; the first match decides):
 
 Cancel rules (`decideCancel`): `ALREADY_CANCELLED`, `STATUS_NOT_ALLOWED`, `PAID_ORDER` (reject) and `UNPAID_ORDER` (auto-approve); see [The cancel_order tool](#the-cancel_order-tool).
 
-Codes that do not come from the policy: `ORDER_NOT_FOUND` (missing or trashed order), `STORE_UNAVAILABLE` (the order could not be read), the store's refusal of a refund or cancel (`AUTH`, `ORDER_NOT_FOUND`, `STORE_REFUSED`, `INVALID_REQUEST`, `WRITE_KEY_MISSING`), and from reconciliation `NOT_IN_STORE` and `INTERRUPTED`.
+Codes that do not come from the policy: `PREVIOUSLY_DENIED` (a person denied a refund for this order within `deniedCooldownDays`), `ORDER_NOT_FOUND` (missing or trashed order), `STORE_UNAVAILABLE` (the order could not be read), the store's refusal of a refund or cancel (`AUTH`, `ORDER_NOT_FOUND`, `STORE_REFUSED`, `INVALID_REQUEST`, `WRITE_KEY_MISSING`), and from reconciliation `NOT_IN_STORE` and `INTERRUPTED`.
 
 ## Architecture
 
@@ -297,8 +350,13 @@ flowchart TB
         RC[requests:reconcile]
     end
 
-    PG[(Postgres<br/>schema gateway<br/>role gateway_app<br/>verified TLS)]
+    subgraph Approvals[Approval process]
+        AP[npm run approvals<br/>role gateway_approver]
+    end
+
+    PG[(Postgres<br/>schema gateway<br/>roles gateway_app, gateway_approver<br/>verified TLS)]
     STORE[(WooCommerce REST API<br/>or Shopify GraphQL Admin API)]
+    SLACK[(Slack<br/>Socket Mode)]
 
     CC -->|stdio| ENTRY
     N8N -->|Streamable HTTP| ENTRY
@@ -314,6 +372,10 @@ flowchart TB
     DBL --> PG
     ADAPTER -->|read-only key or read app: every read| STORE
     ADAPTER -->|write key or write app: refund, cancel| STORE
+    AP -->|messages, clicks| SLACK
+    AP -->|decisions, own SQL| PG
+    AP -->|fresh check| POLICY
+    AP -->|re-read, approved refunds| ADAPTER
 ```
 
 - **One server, two entry points.** Both build the same server from one factory (`server.ts`). Over HTTP the server is **stateless**: a fresh instance per request. Everything with a connection or a secret (policy, adapter, database pool) is built once per process in `runtime.ts`; the action tools are registered only when the write key and the database are configured.
@@ -321,6 +383,7 @@ flowchart TB
 - **Database layer** (`src/db/`) is the only code that writes request rows; every row change is saved together with its audit entry in one transaction, and no transaction is open while the store is called.
 - **Store layer:** `src/store/adapter.ts` is the platform-neutral adapter interface, `src/woo/` the WooCommerce version and `src/shopify/` the Shopify version; `src/store/factory.ts` builds the one that `STORE_PLATFORM` names. The flows use the adapter: `getOrder` returns a small snapshot without customer data (status, paid, currency, total and refunded cents, delivery date); `createRefund` and `cancelOrder` end as done, refused or `unknown`, and "refused" is only used for store answers measured to change nothing; `findRefund` looks up a refund by the gateway's request id. Every WooCommerce request goes through one function (`src/woo/request.ts`): only GET, POST and PUT, a path allowlist, no redirects, a 10 s timeout, and the store's error text is never passed on. Every Shopify GraphQL request goes through `src/shopify/request.ts`: POST to the GraphQL endpoint only, no redirects, a 10 s timeout, and Shopify's error messages are never passed on.
 - **Operator scripts** run as the same restricted database role. `requests:reconcile` builds the adapter without the write key.
+- **Approval process** (`src/approvals/`, `npm run approvals`): a separate, long-running process with its own database role (`gateway_approver`) and its own SQL (`src/db/approvals.ts`). It uses the same policy and store adapter as the server. Only `boltApp.ts` imports the Slack library; the rest is tested without Slack.
 
 ## Security model
 
@@ -341,6 +404,21 @@ flowchart TB
 
 Request order on the HTTP server: Host/Origin guards → `/healthz` (no auth, no data) → path check → Bearer token → MCP.
 
+### Slack approval
+
+| Layer | What it does |
+|---|---|
+| Socket Mode | The process connects out to Slack; there is no public endpoint to protect |
+| Who may decide | Only member IDs in `SLACK_APPROVER_IDS`. Clicks from another workspace or channel are ignored; the bot user on the list stops the start |
+| Separate database role | Only `gateway_approver` may approve or deny (a database trigger), only before the expiry and only once. The MCP server's role cannot |
+| No blind approval | After Approve the order is read again and the current policy decides again; the refund carries the request id, which reconciliation can find in the store |
+| Confirm dialogs | Both buttons ask again before anything is sent |
+| No customer data | The message carries order facts only; the button value is the request id |
+| Logging | The Slack library only gets a masking logger that cannot be switched to debug (debug output would print whole payloads, which carry a verification token and a reply URL). Only IDs and codes are logged |
+| Fixed Slack addresses | The Web API address is always `https://slack.com/api/`, even if `SLACK_API_URL` is set in `.env`; private replies only go to `https://hooks.slack.com/` |
+| No automatic retries | The Slack client never retries a call: a retried post could post twice |
+| Pinned packages | `@slack/bolt` 5.2.1 exactly, and its Slack sub-packages pinned with npm `overrides` to the versions measured before they were added |
+
 ### Database
 
 Read tools never touch the database. The action tools do, and they fail closed if the database is down: nothing is sent to the store.
@@ -349,10 +427,10 @@ Read tools never touch the database. The action tools do, and they fail closed i
 |---|---|
 | Verified TLS | Connections use full certificate verification against the provider's CA. The negative case (a valid but wrong CA) is tested and rejected |
 | Private schema | Tables live in `gateway`, not `public`, so no platform default grants apply to them |
-| Least-privilege role | The server connects as `gateway_app`: select/insert, plus update of result columns on open rows. No delete, no DDL. Admin credentials are in a separate file the server never loads |
+| Least-privilege role | The server connects as `gateway_app`: select/insert, plus update of result columns on open rows. No delete, no DDL. Admin credentials are in a separate file the server never loads. The approval process has its own role, `gateway_approver` |
 | Idempotency in the database | A unique key per store, and at most one open request per order (partial unique index). A retry with a new key cannot run while the first request is still open |
 | Append-only audit log | No update/delete grant, no RLS policy for them, and triggers that reject `UPDATE`, `DELETE` and `TRUNCATE` |
-| Password handling | The app password is generated and hashed locally; the database only receives a SCRAM-SHA-256 verifier. It is never printed or typed |
+| Password handling | The app password (and the approval process's password) is generated and hashed locally; the database only receives a SCRAM-SHA-256 verifier. It is never printed or typed |
 | Self-test | `npm run db:selftest` runs as the app role and checks the happy path and everything that must be rejected, in one transaction that is rolled back |
 
 Design, decisions and known limits: [docs/database.md](docs/database.md).
@@ -364,6 +442,7 @@ Personal data, retention and the terms a merchant accepts: [docs/data-protection
 - Node.js 22.12 or later (developed and tested on Node 24)
 - A WooCommerce store with a REST API key (read-only is enough for the read tools; the action tools need a second Read/Write key), or a Shopify store with two Dev Dashboard apps (see [Turning it on (Shopify)](#turning-it-on-shopify))
 - For the action tools: a Postgres database. Developed on Supabase (Postgres 17); the SQL uses no Supabase-only features
+- For human approval: a Slack workspace where you can create an app
 
 ## Setup
 
@@ -393,6 +472,9 @@ node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
 | `MCP_HTTP_HOST` | HTTP only | Default `127.0.0.1` |
 | `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_CA_CERT` | database | Connection and CA certificate path (see `.env.example`) |
 | `DB_USER`, `DB_PASSWORD` | database | Written by `npm run app-password:rotate`; do not type them |
+| `SLACK_APP_TOKEN`, `SLACK_BOT_TOKEN` | approval process | Written by `npm run slack-keys:set-app` / `set-bot`; do not type them |
+| `SLACK_APPROVAL_CHANNEL`, `SLACK_APPROVER_IDS` | approval process | The channel ID and the approvers' member IDs, written by `npm run slack-keys:set-approval` |
+| `DB_APPROVER_USER`, `DB_APPROVER_PASSWORD` | approval process | Written by `npm run app-password:rotate-approver`; do not type them. The MCP server never uses them |
 
 The server fails fast on invalid configuration and prints only variable names, never values. A missing write key or database only switches the action tools off; a broken database configuration or policy file stops the server.
 
@@ -438,11 +520,16 @@ Run `npm run build` again after every code change and restart Claude Code. Claud
 | `npm run typecheck` | Type-check without emitting |
 | `npm run migrate:status` | Read-only: applied and pending database migrations |
 | `npm run migrate:apply` | Apply pending migrations in one transaction (needs `.env.admin`) |
-| `npm run app-password:status` | Read-only: state of the app role and of `.env` |
+| `npm run app-password:status` | Read-only: state of the app role and the approval role, and of `.env` |
 | `npm run app-password:rotate` | Set a new random password for the app role and update `.env` (needs `.env.admin`) |
+| `npm run app-password:rotate-approver` | The same for the approval process's role `gateway_approver` |
 | `npm run db:selftest` | Check the app role's permissions on the live database; always rolled back |
 | `npm run requests:cancel-pending` | List this store's refund requests waiting for a person and cancel them after `yes`, each with its audit entry |
-| `npm run requests:reconcile` | Finish this store's unclear refund and cancel requests from what the store shows (read key only), after `yes`, each with its audit entry |
+| `npm run requests:reconcile` | Finish this store's unclear refund and cancel requests (and approved refunds the approval process did not finish) from what the store shows (read key only), after `yes`, each with its audit entry |
+| `npm run approvals` | The approval process: Slack messages, approvals, denials, expiries and approved refunds for this store |
+| `npm run slack-keys:status` | Read-only: are the Slack settings in `.env`, and do they look right? (no network) |
+| `npm run slack-keys:set-app` / `set-bot` / `set-approval` | Ask for the app-level token or the bot token with a hidden prompt, or for the channel and approver IDs, and write them to `.env` |
+| `npm run slack-keys:check` | Check both Slack tokens live; posts nothing |
 | `npm run woo-write-key:status` | Read-only: is the WooCommerce write key in `.env`, and does it look right? |
 | `npm run woo-write-key:set` | Ask for the write key and secret with a hidden prompt and write them to `.env` |
 | `npm run woo:selftest` | WooCommerce only: check on the live store that the read key is read-only and the write key can write; changes nothing |
@@ -471,14 +558,16 @@ Unit tests (Vitest) cover the security-critical logic, and run on every push via
 - **Key permission probe:** how the store's answers are judged for a read-only key and for a write key, using answers recorded from a real WooCommerce store
 - **Store adapters:** one contract test suite that both the WooCommerce and the Shopify adapter pass (order snapshot, the three refund outcomes, the four lookup outcomes, cancel per platform), with fake store answers in each platform's measured format. The Shopify adapter's own tests cover the status mapping, the delivery date, the single-sale check and the exact refund request
 - **Shopify requests and tokens:** any GraphQL error discards the data; a token is reused only until the expiry Shopify gave it; no client ID, secret or token appears in a message
+- **Approval process:** the message for every status, built only from the stored row and without customer data; every click check and its order; the fresh check after an approval; the start checks; the posting, expiry and update rounds, and every path of a click (deny, approve, refused, already decided, expired, store or database failing), with a fake Slack and a fake database
+- **Slack settings and logging:** token, channel and member ID rules; the masking logger never prints a token, a socket URL or a reply URL; the Slack client always uses `https://slack.com/api/`, whatever `.env` says
 
-Integration tests run the database layer and both flows (including the 10-way races, a cancel racing a refund, and lost store answers finished by reconciliation) against a real local Postgres as the restricted app role, with an in-memory store. They are opt-in and refuse to run against anything but a local database (`localhost`, `127.0.0.1`, `::1`), because the audit log is append-only. To run them: a local Postgres with TLS, the `DB_*` settings in `.env`, `npm run migrate:apply` and `npm run app-password:rotate`, then
+Integration tests run the database layer and both flows (including the 10-way races, a cancel racing a refund, and lost store answers finished by reconciliation) against a real local Postgres as the restricted app role, with an in-memory store. The approval tests do the same as `gateway_approver` (ten simultaneous clicks end as one decision and at most one refund), and one end-to-end test runs the approval process against a local fake Slack (its HTTP API and its Socket Mode WebSocket). They are opt-in and refuse to run against anything but a local database (`localhost`, `127.0.0.1`, `::1`), because the audit log is append-only. To run them: a local Postgres with TLS, the `DB_*` settings in `.env`, `npm run migrate:apply` and `npm run app-password:rotate`, then
 
 ```bash
 GATEWAY_DB_TEST=1 npx vitest run
 ```
 
-Each run uses a random store id, so they can run again on the same database. Currently: 1429 unit tests in 37 files, and 105 integration tests in 4 files (skipped by `npm test`). The integration tests and the two self-tests (`npm run db:selftest`, `npm run woo:selftest`) need a real database or a real store, so they are run manually and not in CI yet.
+Each run uses a random store id, so they can run again on the same database. Currently: 1931 unit tests in 47 files, and 159 integration tests in 7 files (skipped by `npm test`). The integration tests and the two self-tests (`npm run db:selftest`, `npm run woo:selftest`) need a real database or a real store, so they are run manually and not in CI yet.
 
 ## Project structure
 
@@ -497,11 +586,15 @@ src/
     dbConfig.ts       settings for scripts (fail fast)
     pool.ts           connection pool for scripts
     refundRequests.ts refund requests: claim, steps, replays, operator cancels, reconciliation; audit
+    approvals.ts      the approval process's SQL (role gateway_approver): post, decide, expire, lock
     cancelRequests.ts cancel requests: claim, steps, replays, reconciliation; each with its audit entry
     scram.ts          SCRAM-SHA-256 verifier + password generator
   http/
     auth.ts           constant-time bearer token check
     httpConfig.ts     HTTP-only settings
+  approvals/          the approval process: message, click checks, fresh check, start checks,
+                      masking logger, process rounds (no Slack import), boltApp.ts (the only Slack import)
+  slack/              Slack setting rules, read-only token check
   tools/              MCP tools + output envelope
   woo/                WooCommerce adapter, the one request function, money parsing,
                       OAuth signing, key rules, key permission probe
@@ -509,12 +602,14 @@ src/
                       in-memory app tokens, app credential rules
   scripts/
     migrate.ts            migration runner (admin)
-    set-app-password.ts   app role password rotation (admin)
+    set-app-password.ts   app and approval role password rotation (admin)
     selftest-db.ts        permission self-test (runs as the app role)
     cancel-pending.ts     cancel refund requests waiting for a person
     reconcile.ts          finish unclear refund and cancel requests from the store (read key only)
     set-woo-write-key.ts  store write key via hidden prompt (admin)
     set-shopify-keys.ts   Shopify app credentials via hidden prompt (admin)
+    set-slack-keys.ts     Slack tokens via hidden prompt, channel and approvers (admin)
+    approvals.ts          the approval process (npm run approvals)
     selftest-woo.ts       key permission self-test on the live store
     promptSecret.ts       hidden terminal input
     envFile.ts            safe .env line changes
@@ -524,7 +619,7 @@ config/policy.shopify.json  the same refund rules for Shopify (no cancel)
 migrations/           plain SQL, forward-only, checksummed
 docs/database.md      database design, decisions, known limits
 docs/data-protection.md  personal data, retention, merchant terms
-test/                 Vitest unit tests + opt-in database integration tests
+test/                 Vitest unit tests + opt-in database integration tests; fakeSlack.ts is a test helper
 .github/workflows/    CI: typecheck, tests and build on every push
 ```
 
@@ -540,8 +635,9 @@ test/                 Vitest unit tests + opt-in database integration tests
 | **Done** | `cancel_order` on WooCommerce: unpaid orders only; the same claim, live re-read, policy, lock, replay and audit; race-tested; not run live yet |
 | **Done** | Reconciliation: `unknown` and interrupted refund and cancel requests are finished from what the store shows (operator script, read key only), never by a blind retry |
 | **Done** | `request_refund` on Shopify (GraphQL Admin API, `STORE_PLATFORM=shopify`): the same flow and rules, Shopify's idempotency key on every refund, one contract test suite for both adapters; tested live on a Shopify dev store |
+| **Done** | Human approval in Slack: a separate process with its own database role; approve, deny, expire; a fresh check after every approval; tested live on WooCommerce |
 | Planned | Read tools on Shopify (`get_order` without customer names, `search_orders`) |
-| Planned | Human approval in Slack (approve, deny, expire), a `get_action_status` tool, attack tests |
+| Planned | A `get_action_status` tool, attack tests on the approval process, the Slack approval of a Shopify refund run live |
 | Planned | Daily auto-approve cap, kill switch, rate limits, `docs/security.md` with an OWASP MCP Top 10 mapping |
 
 Out of scope: multi-tenant hosting, a web dashboard, a third store platform, refunds through a real payment gateway.
@@ -550,7 +646,12 @@ Out of scope: multi-tenant hosting, a web dashboard, a third store platform, ref
 
 ## Known limits
 
-- A request held for a person keeps its order locked until Slack approval exists; until then only `npm run requests:cancel-pending` releases it.
+- A request held for a person keeps its order locked until someone decides in Slack, it expires (24 hours), or an operator cancels it. While the approval process is not running, nothing is posted and nothing expires (a click after the expiry time is refused by the database); when it starts again, it posts the waiting requests and expires the overdue ones.
+- Only refunds can be approved in Slack. A cancel is never held for a person.
+- One approval process per store. If it crashes between posting a message and saving its reference, the request is posted again after a restart (harmless: a second click shows "already decided").
+- Clicks that arrive while the process is stopping are acknowledged but not carried out; the buttons stay and work again after a restart. A request cancelled by an operator while the process was off for more than 48 hours keeps its buttons until someone clicks; the click then shows the result.
+- A Slack message keeps the order facts as they were when it was posted. The decision always uses the order read again after the click.
+- The 24-hour expiry, a click by someone not on the list and the Shopify approval path are tested, but have not been run live.
 - An `unknown` store answer, or a crash between the claim and the last step, keeps a refund or cancel request open and the order locked until an operator runs `npm run requests:reconcile`, at least 15 minutes later. This is on purpose: it is never retried blindly.
 - If a process stalls for more than 15 minutes exactly while sending a refund or a cancel (for example a laptop going to sleep mid-request), it could still reach the store after reconciliation marked the request `failed`. Very unlikely, but possible.
 - Two store refunds with the same request id, an order that is gone, or any other `ALERT` case keep the request open and the order locked. There is no operator tool for these yet, only SQL as the database admin.
@@ -558,7 +659,7 @@ Out of scope: multi-tenant hosting, a web dashboard, a third store platform, ref
 - `cancel_order` never returns money and refuses paid orders, so in practice it only cancels `pending` and `on-hold` orders; a paid order must be handled by a person in the store. WooCommerce itself would cancel any order, even a `completed` one.
 - `timeZone` in `config/policy.json` (and `config/policy.shopify.json`) must be kept equal to the store's setting by hand.
 - An agent that keeps sending new keys can get further small refunds on the same order only while the total stays within the $25 auto-approve limit.
-- The `actor` in the audit log is the transport (`stdio` / `http`) or the script name, not a verified person. The HTTP transport has one shared bearer token.
+- The `actor` in the audit log is the transport (`stdio` / `http`) or the script name, not a verified person. The HTTP transport has one shared bearer token. Approvals and denials carry the Slack member ID of the person who clicked.
 - The audit log is protected against the app and against mistakes, not against the database owner, who can disable triggers.
 - WooCommerce answers were measured on version 11.1.2; on other versions an unrecognised answer becomes `unknown` (safe, but it needs a person).
 - On Shopify only `request_refund` is offered: no read tools and no `cancel_order`.
@@ -567,7 +668,7 @@ Out of scope: multi-tenant hosting, a web dashboard, a third store platform, ref
 - On Shopify the delivery date is `deliveredAt`, whatever set it (carrier tracking or a person marking the fulfillment delivered). An order with a cancelled fulfillment counts as not delivered.
 - Reconciliation on Shopify matches the refund note exactly: a person typing the same note on another refund makes it stop with an `ALERT` (duplicate). A full page of fulfillments (50), transactions (50) or refunds (100) is treated as "not sure", never as all of them.
 - According to Shopify's announcement, an app's protected customer data access must be enabled again if the app has not used it for 60 days.
-- A reused key, or a second request refused because the order is locked, leaves no audit row (a reused key leaves one stderr line).
+- For `cancel_order`, a reused key or a second request refused because the order is locked leaves no audit row (a reused key leaves one stderr line). For refunds both write a `refusal` row.
 - Tool annotations such as `destructiveHint` are hints for the client, not a security layer.
 
 More, with reasons: [docs/database.md](docs/database.md).
