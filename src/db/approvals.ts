@@ -323,16 +323,23 @@ const SELECT_FINAL_MESSAGES = `select ${COLUMNS} from gateway.action_requests
     and status in (${FINAL_STATUSES.map((status) => `'${status}'`).join(', ')})
     and updated_at > now() - make_interval(hours => $2::int)
   order by updated_at, id
-  limit $3`;
+  limit $3 offset $4`;
 
-/** This store's requests with a message and a final status, changed within the last withinHours, oldest first. */
+/**
+ * This store's requests with a message and a final status, changed within the last withinHours, oldest first.
+ * offset: how many of them to skip (the caller reads page by page).
+ */
 export async function listFinalMessages(
   db: RequestsDb,
-  options: Readonly<{ storeId: string; withinHours: number; limit: number }>,
+  options: Readonly<{ storeId: string; withinHours: number; limit: number; offset?: number }>,
 ): Promise<ApprovalRow[]> {
-  checkLimit(options.withinHours, 168, 'listFinalMessages (withinHours)');
-  checkLimit(options.limit, 100, 'listFinalMessages');
-  const result = await db.query(SELECT_FINAL_MESSAGES, [options.storeId, options.withinHours, options.limit]);
+  const { storeId, withinHours, limit, offset = 0 } = options;
+  checkLimit(withinHours, 168, 'listFinalMessages (withinHours)');
+  checkLimit(limit, 100, 'listFinalMessages');
+  if (!Number.isSafeInteger(offset) || offset < 0) {
+    throw new Error('listFinalMessages: offset must be a non-negative whole number');
+  }
+  const result = await db.query(SELECT_FINAL_MESSAGES, [storeId, withinHours, limit, offset]);
   return result.rows.map((record) => approvalRowFromDb(record));
 }
 

@@ -402,7 +402,7 @@ describe('listFinalMessages', () => {
     const rows = await listFinalMessages(fake.db, { storeId: 'lumio-demo', withinHours: 48, limit: 20 });
     expect(rows).toHaveLength(1);
     expect(rows[0]?.status).toBe('denied');
-    expect(fake.calls[0]?.params).toEqual(['lumio-demo', 48, 20]);
+    expect(fake.calls[0]?.params).toEqual(['lumio-demo', 48, 20, 0]); // no offset given: the first page
     expect(fake.calls[0]?.via).toBe('pool');
     const sql = fake.sqls()[0];
     expect(sql).toContain("where store_id = $1 and action = 'refund' and slack_message_ts is not null");
@@ -410,7 +410,7 @@ describe('listFinalMessages', () => {
       "and status in ('succeeded', 'rejected', 'failed', 'unknown', 'denied', 'expired', 'cancelled')",
     );
     expect(sql).toContain('and updated_at > now() - make_interval(hours => $2::int)');
-    expect(sql).toContain('order by updated_at, id limit $3');
+    expect(sql).toContain('order by updated_at, id limit $3 offset $4');
   });
 
   it('the final statuses: everything after a decision except approved (its refund is still running)', () => {
@@ -431,6 +431,8 @@ describe('listFinalMessages', () => {
     [{ withinHours: 1.5, limit: 20 }, 'listFinalMessages (withinHours): limit must be a whole number from 1 to 168'],
     [{ withinHours: 48, limit: 0 }, 'listFinalMessages: limit must be a whole number from 1 to 100'],
     [{ withinHours: 48, limit: 101 }, 'listFinalMessages: limit must be a whole number from 1 to 100'],
+    [{ withinHours: 48, limit: 50, offset: -1 }, 'listFinalMessages: offset must be a non-negative whole number'],
+    [{ withinHours: 48, limit: 50, offset: 0.5 }, 'listFinalMessages: offset must be a non-negative whole number'],
   ])('refuses %o before any query', async (options, message) => {
     const fake = fakeDb([]);
     await expect(listFinalMessages(fake.db, { storeId: 'lumio-demo', ...options })).rejects.toThrow(
@@ -439,13 +441,13 @@ describe('listFinalMessages', () => {
     expect(fake.calls).toEqual([]);
   });
 
-  it('accepts the edges 1 and 168 hours', async () => {
+  it('accepts the edges 1 and 168 hours, and passes the offset on', async () => {
     const fake = fakeDb([{ rows: [] }, { rows: [] }]);
     await listFinalMessages(fake.db, { storeId: 'lumio-demo', withinHours: 1, limit: 1 });
-    await listFinalMessages(fake.db, { storeId: 'lumio-demo', withinHours: 168, limit: 100 });
+    await listFinalMessages(fake.db, { storeId: 'lumio-demo', withinHours: 168, limit: 100, offset: 300 });
     expect(fake.calls.map((call) => call.params)).toEqual([
-      ['lumio-demo', 1, 1],
-      ['lumio-demo', 168, 100],
+      ['lumio-demo', 1, 1, 0],
+      ['lumio-demo', 168, 100, 300],
     ]);
   });
 });

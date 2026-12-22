@@ -59,7 +59,7 @@ export type ApprovalsDb = Readonly<{
   recordNotApprover: (refusal: Readonly<{ requestId: string; storeId: string; userId: string }>) => Promise<boolean>;
   expireDue: (options: Readonly<{ storeId: string; limit: number }>) => Promise<ApprovalRow[]>;
   listFinalMessages: (
-    options: Readonly<{ storeId: string; withinHours: number; limit: number }>,
+    options: Readonly<{ storeId: string; withinHours: number; limit: number; offset?: number }>,
   ) => Promise<ApprovalRow[]>;
   recordStep: (step: RefundStep) => Promise<SavedStep>;
 }>;
@@ -430,6 +430,9 @@ export async function postRound(deps: ProcessDeps): Promise<number> {
 /**
  * C1 + C2 + row 9: expire what is due, then bring every recent final message up to date (cancelled by an operator,
  * settled by reconciliation, decided while an update failed). Returns how many messages were updated.
+ * Reads page by page: results already shown are skipped, so they must not keep newer ones out of the list. At most
+ * FINAL_LIMIT updates are tried per round (no burst to Slack after a restart); the next round goes on. A row that
+ * changes between two pages can be missed once; the next round sees it.
  */
 export async function housekeepingRound(deps: ProcessDeps): Promise<number> {
   let updated = 0;
@@ -437,21 +440,31 @@ export async function housekeepingRound(deps: ProcessDeps): Promise<number> {
   for (const row of expired) {
     deps.log(`request ${row.id}: expired`);
   }
-  const finals = await deps.db.listFinalMessages({
-    storeId: deps.storeId,
-    withinHours: FINAL_WINDOW_HOURS,
-    limit: FINAL_LIMIT,
-  });
-  for (const row of finals) {
-    if (deps.shown.has(shownKey(row)) || row.slackChannel === null || row.slackMessageTs === null) {
-      continue;
+  let tried = 0;
+  for (let offset = 0; ; offset += FINAL_LIMIT) {
+    const finals = await deps.db.listFinalMessages({
+      storeId: deps.storeId,
+      withinHours: FINAL_WINDOW_HOURS,
+      limit: FINAL_LIMIT,
+      offset,
+    });
+    for (const row of finals) {
+      if (deps.shown.has(shownKey(row)) || row.slackChannel === null || row.slackMessageTs === null) {
+        continue;
+      }
+      if (tried === FINAL_LIMIT) {
+        return updated;
+      }
+      tried += 1;
+      if (await showResult(deps, row, row.slackChannel, row.slackMessageTs)) {
+        deps.shown.add(shownKey(row));
+        updated += 1;
+      }
     }
-    if (await showResult(deps, row, row.slackChannel, row.slackMessageTs)) {
-      deps.shown.add(shownKey(row));
-      updated += 1;
+    if (finals.length < FINAL_LIMIT) {
+      return updated;
     }
   }
-  return updated;
 }
 
 // ---- The two loops ----

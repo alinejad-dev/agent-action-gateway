@@ -142,7 +142,9 @@ function fakeDb(rows: ApprovalRow[], options: { failStep?: boolean; expired?: Se
     },
     listFinalMessages: async (args) => {
       calls.push({ name: 'listFinalMessages', args });
-      return [...table.values()].filter((r) => FINAL.has(r.status) && r.slackMessageTs !== null);
+      const found = [...table.values()].filter((r) => FINAL.has(r.status) && r.slackMessageTs !== null);
+      const offset = args.offset ?? 0;
+      return found.slice(offset, offset + args.limit);
     },
     recordStep: async (step) => {
       calls.push({ name: 'recordStep', args: step });
@@ -653,7 +655,10 @@ describe('housekeepingRound (C1, C2, row 9)', () => {
     expect(await housekeepingRound(t.deps)).toBe(2);
     expect(t.db.calls.slice(0, 2)).toEqual([
       { name: 'expireDue', args: { storeId: 'lumio-demo', limit: EXPIRE_LIMIT } },
-      { name: 'listFinalMessages', args: { storeId: 'lumio-demo', withinHours: FINAL_WINDOW_HOURS, limit: FINAL_LIMIT } },
+      {
+        name: 'listFinalMessages',
+        args: { storeId: 'lumio-demo', withinHours: FINAL_WINDOW_HOURS, limit: FINAL_LIMIT, offset: 0 },
+      },
     ]);
     expect([EXPIRE_LIMIT, FINAL_LIMIT, FINAL_WINDOW_HOURS]).toEqual([50, 50, 48]);
     expect(t.slack.calls.map((c) => [c.ts, c.text])).toEqual([
@@ -687,6 +692,43 @@ describe('housekeepingRound (C1, C2, row 9)', () => {
     const before = t.slack.calls.length;
     expect(await housekeepingRound(t.deps)).toBe(0);
     expect(t.slack.calls).toHaveLength(before);
+  });
+
+  /** count denied requests, each with its own message. */
+  const deniedRows = (count: number) =>
+    Array.from({ length: count }, (_, i) =>
+      row({
+        ...withMessage,
+        id: `00000000-0000-4000-8000-${String(i).padStart(12, '0')}`,
+        slackMessageTs: `1797491738.${String(i).padStart(6, '0')}`,
+        status: 'denied',
+        approver: ALI,
+      }),
+    );
+
+  it('a full page of results already shown: a newer result is still updated', async () => {
+    const t = setup(deniedRows(FINAL_LIMIT));
+    expect(await housekeepingRound(t.deps)).toBe(FINAL_LIMIT);
+    // Changed last, so it comes after the full page.
+    t.db.table.set(ID, row({ ...withMessage, slackMessageTs: '1797491999.000100', status: 'cancelled' }));
+    expect(await housekeepingRound(t.deps)).toBe(1);
+    expect(t.slack.calls.at(-1)?.ts).toBe('1797491999.000100');
+    expect(t.slack.calls.at(-1)?.text).toContain('Cancelled by an operator');
+    expect(await housekeepingRound(t.deps)).toBe(0);
+  });
+
+  it('tries at most FINAL_LIMIT updates per round; the next round goes on', async () => {
+    const t = setup(deniedRows(FINAL_LIMIT + 10));
+    expect(await housekeepingRound(t.deps)).toBe(FINAL_LIMIT);
+    expect(t.slack.calls).toHaveLength(FINAL_LIMIT);
+    expect(await housekeepingRound(t.deps)).toBe(10);
+    expect(new Set(t.slack.calls.map((c) => c.ts)).size).toBe(FINAL_LIMIT + 10);
+  });
+
+  it('failed updates count towards the limit (no burst of calls while Slack refuses them)', async () => {
+    const t = setup(deniedRows(FINAL_LIMIT + 10), { slack: { update: 'fail' } });
+    expect(await housekeepingRound(t.deps)).toBe(0);
+    expect(t.slack.calls).toHaveLength(FINAL_LIMIT);
   });
 
   it('a row without an expiry is never shown (logged)', async () => {
