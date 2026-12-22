@@ -16,8 +16,11 @@ import { NOT_APPROVER_TEXT } from '../src/approvals/click.js';
 import {
   approvalsDb,
   EXPIRED_TEXT,
+  FINAL_LIMIT,
   handleClick,
   housekeepingRound,
+  NOT_READY_TEXT,
+  OTHER_MESSAGE_TEXT,
   postRound,
   type ProcessDeps,
   type SlackApi,
@@ -370,6 +373,79 @@ describe.skipIf(!ENABLED)('approval process logic on the real gateway_approver (
     expect((await rowOf(id)).status).toBe('cancelled');
     expect(w.slackCalls.at(-1)?.text).toBe('Already decided. Cancelled by an operator. Nothing was refunded.');
   });
+
+  it('a click from another message: nothing decided or updated, a clear answer; the saved one still works', async () => {
+    const store = newStore();
+    const small = await pendingRequest(store, '19');
+    const other = await pendingRequest(store, '20');
+    const w = world(store);
+    expect(await postRound(w.deps)).toBe(2);
+    const smallRow = await rowOf(small);
+    const otherRow = await rowOf(other);
+    await handleClick(w.deps, payload(other, smallRow.slack_message_ts)); // another request's message
+    await handleClick(w.deps, payload(other, '1797491700.000001', 'deny_refund')); // an older copy
+    expect(w.slackCalls.slice(2)).toEqual([
+      { name: 'respond', text: OTHER_MESSAGE_TEXT },
+      { name: 'respond', text: OTHER_MESSAGE_TEXT },
+    ]);
+    expect(await rowOf(small)).toEqual(smallRow);
+    expect(await rowOf(other)).toEqual(otherRow);
+    expect(w.refunds).toEqual([]);
+    expect(await audits(other)).toHaveLength(1);
+
+    await handleClick(w.deps, payload(other, otherRow.slack_message_ts));
+    expect((await rowOf(other)).status).toBe('succeeded');
+    expect(await rowOf(small)).toEqual(smallRow);
+    // An older copy clicked after the decision: still only the private answer.
+    await handleClick(w.deps, payload(other, '1797491700.000001'));
+    expect(w.slackCalls.at(-1)).toEqual({ name: 'respond', text: OTHER_MESSAGE_TEXT });
+    expect(w.refunds).toHaveLength(1);
+    expect(await housekeepingRound(w.deps)).toBe(0);
+  });
+
+  it('a click before the message is saved: nothing decided, "click again"; the same click afterwards decides', async () => {
+    const store = newStore();
+    const id = await pendingRequest(store, '21');
+    const w = world(store);
+    let early: unknown = null;
+    const db = {
+      ...w.deps.db,
+      saveMessage: async (message: Parameters<ProcessDeps['db']['saveMessage']>[0]) => {
+        early = payload(id, message.messageTs);
+        await handleClick(w.deps, early);
+        return w.deps.db.saveMessage(message);
+      },
+    };
+    expect(await postRound({ ...w.deps, db })).toBe(1);
+    expect(w.slackCalls.at(-1)).toEqual({ name: 'respond', text: NOT_READY_TEXT });
+    expect(await rowOf(id)).toMatchObject({ status: 'pending_approval', approver: null });
+    expect(w.refunds).toEqual([]);
+    await handleClick(w.deps, early);
+    expect((await rowOf(id)).status).toBe('succeeded');
+    expect(w.refunds).toHaveLength(1);
+  });
+
+  it('more than one page of results: each message updated once, a newer result is not hidden by shown ones', async () => {
+    const store = newStore();
+    const w = world(store);
+    const cancelled = async (orderId: string) => {
+      const id = await pendingRequest(store, orderId);
+      const messageTs = `1797491900.${orderId.padStart(6, '0')}`;
+      expect(await w.deps.db.saveMessage({ id, storeId: store, channel: CHANNEL, messageTs })).toBe(true);
+      expect((await cancelPendingRefund(app, { id, storeId: store })).outcome).toBe('cancelled');
+      return messageTs;
+    };
+    for (let i = 0; i < FINAL_LIMIT + 5; i += 1) await cancelled(`${1000 + i}`);
+    expect(await housekeepingRound(w.deps)).toBe(FINAL_LIMIT);
+    expect(await housekeepingRound(w.deps)).toBe(5);
+    expect(await housekeepingRound(w.deps)).toBe(0);
+    const updated = w.slackCalls.filter((c) => c.name === 'update').map((c) => c.ts);
+    expect(updated).toHaveLength(FINAL_LIMIT + 5);
+    expect(new Set(updated).size).toBe(FINAL_LIMIT + 5);
+    const newest = await cancelled('2000');
+    expect(await housekeepingRound(w.deps)).toBe(1);
+    expect(w.slackCalls.at(-1)?.ts).toBe(newest);
+  }, 30_000);
 
   it('a click on a request of another store is "unknown" and changes nothing', async () => {
     const store = newStore();

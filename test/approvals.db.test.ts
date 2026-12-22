@@ -12,10 +12,12 @@ import { resolve } from 'node:path';
 import { parseEnv } from 'node:util';
 import pg, { type Pool } from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { answerFromAction } from '../src/actions/actionStatus.js';
 import { cancelRequestHash } from '../src/actions/cancelInput.js';
 import { refundRequestHash } from '../src/actions/refundInput.js';
 import { planReconcile, SAFE_DELAY_SECONDS } from '../src/actions/reconcileRefund.js';
 import { planAfterApproval, rowAfterApprovedRefund } from '../src/approvals/recheck.js';
+import { readAction } from '../src/db/actionStatus.js';
 import {
   APPROVALS_ACTOR,
   decide,
@@ -30,7 +32,14 @@ import {
 } from '../src/db/approvals.js';
 import { claimCancel } from '../src/db/cancelRequests.js';
 import { createPool, poolOptions, resolveDbSettings, type DbSettings } from '../src/db/dbSettings.js';
-import { claimRefund, listReconcileCandidates, RECONCILE_ACTOR, recordStep } from '../src/db/refundRequests.js';
+import {
+  cancelPendingRefund,
+  claimRefund,
+  listReconcileCandidates,
+  RECONCILE_ACTOR,
+  recordStep,
+  type RequestsDb,
+} from '../src/db/refundRequests.js';
 import type { RefundPolicy } from '../src/policy/policyFile.js';
 
 const ENABLED = process.env.GATEWAY_DB_TEST === '1';
@@ -136,8 +145,20 @@ describe.skipIf(!ENABLED)('approval process SQL as the real gateway_approver (GA
     }
   }
 
+  /** A click from a message that is NOT the one saved with the request. */
   function click(id: string, storeId: string, decision: 'approve' | 'deny', user = APPROVER): DecideRequest {
     return { id, storeId, decision, approver: user, channel: CHANNEL, messageTs: nextTs() };
+  }
+
+  /** A click from the request's saved message (saves one first if there is none), like a person's real click. */
+  async function clickSaved(
+    id: string,
+    storeId: string,
+    decision: 'approve' | 'deny',
+    user = APPROVER,
+  ): Promise<DecideRequest> {
+    if ((await rawRow(id)).slack_message_ts === null) await withMessage(id, storeId);
+    return { ...click(id, storeId, decision, user), messageTs: (await rawRow(id)).slack_message_ts };
   }
 
   async function auditRows(requestId: string) {
@@ -218,7 +239,7 @@ describe.skipIf(!ENABLED)('approval process SQL as the real gateway_approver (GA
       await pendingRequest(newStore(), '1'); // another store
       expect(await saveMessage(approver, { id: withMessage, storeId: store, channel: CHANNEL, messageTs: nextTs() }))
         .toBe(true);
-      expect((await decide(approver, click(denied, store, 'deny'))).outcome).toBe('decided');
+      expect((await decide(approver, await clickSaved(denied, store, 'deny'))).outcome).toBe('decided');
       await expireNow(expired);
 
       const listed = await listToPost(approver, { storeId: store, limit: 10 });
@@ -265,12 +286,12 @@ describe.skipIf(!ENABLED)('approval process SQL as the real gateway_approver (GA
       expect((await auditRows(id)).map((row) => row.event_type)).toEqual(['decision']);
     });
 
-    it('does not save on a decided request or for another store', async () => {
+    it('does not save on a request that no longer waits, or for another store', async () => {
       const store = newStore();
       const id = await pendingRequest(store, '11');
       const elsewhere = { id, storeId: newStore(), channel: CHANNEL, messageTs: nextTs() };
       expect(await saveMessage(approver, elsewhere)).toBe(false);
-      await decide(approver, click(id, store, 'deny'));
+      expect((await cancelPendingRefund(app, { id, storeId: store })).outcome).toBe('cancelled');
       expect(await saveMessage(approver, { id, storeId: store, channel: CHANNEL, messageTs: nextTs() })).toBe(false);
       expect((await rawRow(id)).slack_message_ts).toBeNull();
     });
@@ -280,7 +301,7 @@ describe.skipIf(!ENABLED)('approval process SQL as the real gateway_approver (GA
     it('approve: status, approver and decision time (database clock) + an approval audit entry', async () => {
       const store = newStore();
       const id = await pendingRequest(store, '20');
-      const request = click(id, store, 'approve');
+      const request = await clickSaved(id, store, 'approve');
       const result = await decide(approver, request);
       expect(result).toMatchObject({ outcome: 'decided', row: { id, status: 'approved', approver: APPROVER } });
       const raw = await rawRow(id);
@@ -306,8 +327,8 @@ describe.skipIf(!ENABLED)('approval process SQL as the real gateway_approver (GA
     it('deny, then a second click (approve): not_open, nothing changes, no second audit entry', async () => {
       const store = newStore();
       const id = await pendingRequest(store, '21');
-      expect((await decide(approver, click(id, store, 'deny'))).outcome).toBe('decided');
-      const second = await decide(approver, click(id, store, 'approve', OTHER_APPROVER));
+      expect((await decide(approver, await clickSaved(id, store, 'deny'))).outcome).toBe('decided');
+      const second = await decide(approver, await clickSaved(id, store, 'approve', OTHER_APPROVER));
       expect(second).toMatchObject({
         outcome: 'not_open',
         pastExpiry: false,
@@ -322,8 +343,9 @@ describe.skipIf(!ENABLED)('approval process SQL as the real gateway_approver (GA
     it('after the expiry: not_open with pastExpiry, still pending, no audit entry', async () => {
       const store = newStore();
       const id = await pendingRequest(store, '22');
+      const late = await clickSaved(id, store, 'approve');
       await expireNow(id);
-      const result = await decide(approver, click(id, store, 'approve'));
+      const result = await decide(approver, late);
       expect(result).toMatchObject({ outcome: 'not_open', pastExpiry: true, row: { status: 'pending_approval' } });
       expect((await rawRow(id)).approver).toBeNull();
       expect(await auditRows(id)).toHaveLength(1);
@@ -352,13 +374,88 @@ describe.skipIf(!ENABLED)('approval process SQL as the real gateway_approver (GA
     it('ten clicks at the same moment (approve and deny, two people): exactly one decision', async () => {
       const store = newStore();
       const id = await pendingRequest(store, '25');
+      const { messageTs } = await clickSaved(id, store, 'approve');
       const clicks = Array.from({ length: 10 }, (_, i) =>
-        decide(approver, click(id, store, i % 2 === 0 ? 'approve' : 'deny', i % 3 === 0 ? OTHER_APPROVER : APPROVER)),
+        decide(approver, {
+          ...click(id, store, i % 2 === 0 ? 'approve' : 'deny', i % 3 === 0 ? OTHER_APPROVER : APPROVER),
+          messageTs,
+        }),
       );
       const results = await Promise.all(clicks);
       expect(results.filter((r) => r.outcome === 'decided')).toHaveLength(1);
       expect(results.filter((r) => r.outcome === 'not_open')).toHaveLength(9);
       expect((await auditRows(id)).filter((row) => row.event_type === 'approval')).toHaveLength(1);
+    });
+
+    // The clicked message must be the saved one: checked by the UPDATE itself, on the stored columns.
+    describe('only from the saved message', () => {
+      it.each(['approve', 'deny'] as const)('%s from another message: still waiting, not audited', async (decision) => {
+        const store = newStore();
+        const id = await pendingRequest(store, '26');
+        await withMessage(id, store);
+        const before = await rawRow(id);
+        expect(await decide(approver, click(id, store, decision))).toMatchObject({
+          outcome: 'not_open',
+          pastExpiry: false,
+          row: { status: 'pending_approval', approver: null, slackMessageTs: before.slack_message_ts },
+        });
+        expect(await rawRow(id)).toEqual(before);
+        expect((await auditRows(id)).map((row) => row.event_type)).toEqual(['decision']);
+      });
+
+      it('the same message id in another channel: still waiting', async () => {
+        const store = newStore();
+        const id = await pendingRequest(store, '27');
+        const request = { ...(await clickSaved(id, store, 'approve')), channel: 'C0ITEST0002' };
+        expect((await decide(approver, request)).outcome).toBe('not_open');
+        expect((await rawRow(id)).status).toBe('pending_approval');
+      });
+
+      it('the 500.00 request from the 89.00 message: neither is decided', async () => {
+        const store = newStore();
+        const small = await pendingRequest(store, '28');
+        const big = await pendingRequest(store, '29', 50_000);
+        await withMessage(big, store);
+        const onSmall = await clickSaved(small, store, 'approve');
+        expect((await decide(approver, { ...onSmall, id: big })).outcome).toBe('not_open');
+        expect((await rawRow(big)).status).toBe('pending_approval');
+        expect((await rawRow(small)).status).toBe('pending_approval');
+        // The right message still works.
+        expect((await decide(approver, await clickSaved(big, store, 'approve'))).outcome).toBe('decided');
+      });
+
+      it('before the message is saved, also while the save is uncommitted: nothing decided; then it works', async () => {
+        const store = newStore();
+        const id = await pendingRequest(store, '201');
+        const early = click(id, store, 'approve');
+        const notYet = { outcome: 'not_open', pastExpiry: false, row: { slackMessageTs: null } };
+        expect(await decide(approver, early)).toMatchObject(notYet);
+        const saving = await approver.connect();
+        try {
+          await saving.query('begin');
+          const message = { id, storeId: store, channel: CHANNEL, messageTs: early.messageTs };
+          expect(await saveMessage(saving as unknown as RequestsDb, message)).toBe(true);
+          expect(await decide(approver, early)).toMatchObject(notYet);
+          await saving.query('commit');
+        } finally {
+          saving.release();
+        }
+        expect(await auditRows(id)).toHaveLength(1);
+        expect((await decide(approver, early)).outcome).toBe('decided');
+        expect((await rawRow(id)).status).toBe('approved');
+      });
+
+      it('ten clicks at once, nine from other messages: only the saved one decides', async () => {
+        const store = newStore();
+        const id = await pendingRequest(store, '202');
+        const clicks = Array.from({ length: 10 }, () => click(id, store, 'approve'));
+        clicks[5] = await clickSaved(id, store, 'deny', OTHER_APPROVER);
+        const results = await Promise.all(clicks.map((c) => decide(approver, c)));
+        expect(results.map((r) => r.outcome)).toEqual(
+          results.map((_, i) => (i === 5 ? 'decided' : 'not_open')),
+        );
+        expect(await rawRow(id)).toMatchObject({ status: 'denied', approver: OTHER_APPROVER });
+      });
     });
   });
 
@@ -378,7 +475,7 @@ describe.skipIf(!ENABLED)('approval process SQL as the real gateway_approver (GA
     it('the approver cannot be changed after the decision', async () => {
       const store = newStore();
       const id = await pendingRequest(store, '31');
-      await decide(approver, click(id, store, 'approve'));
+      await decide(approver, await clickSaved(id, store, 'approve'));
       const update = approver.query('update gateway.action_requests set approver = $2 where id = $1', [
         id,
         OTHER_APPROVER,
@@ -420,7 +517,7 @@ describe.skipIf(!ENABLED)('approval process SQL as the real gateway_approver (GA
   describe('after an approval: recordStep as gateway_approver (B9)', () => {
     async function approvedRequest(store: string, orderId: string) {
       const id = await pendingRequest(store, orderId);
-      const result = await decide(approver, click(id, store, 'approve'));
+      const result = await decide(approver, await clickSaved(id, store, 'approve'));
       if (result.outcome !== 'decided') throw new Error('expected decided');
       return result.row;
     }
@@ -544,7 +641,7 @@ describe.skipIf(!ENABLED)('approval process SQL as the real gateway_approver (GA
       const due2 = await pendingRequest(store, '61');
       const notYet = await pendingRequest(store, '62');
       const decided = await pendingRequest(store, '63');
-      await decide(approver, click(decided, store, 'deny'));
+      await decide(approver, await clickSaved(decided, store, 'deny'));
       const otherStore = newStore();
       const elsewhere = await pendingRequest(otherStore, '60');
       for (const id of [due1, due2, elsewhere]) await expireNow(id);
@@ -590,21 +687,18 @@ describe.skipIf(!ENABLED)('approval process SQL as the real gateway_approver (GA
       const pending = await pendingRequest(store, '80');
       await withMessage(pending, store);
       const denied = await pendingRequest(store, '81');
-      await withMessage(denied, store);
-      await decide(approver, click(denied, store, 'deny'));
+      await decide(approver, await clickSaved(denied, store, 'deny'));
       const approved = await pendingRequest(store, '82');
-      await withMessage(approved, store);
-      await decide(approver, click(approved, store, 'approve'));
-      const deniedNoMessage = await pendingRequest(store, '83');
-      await decide(approver, click(deniedNoMessage, store, 'deny'));
+      await decide(approver, await clickSaved(approved, store, 'approve'));
+      const cancelledNoMessage = await pendingRequest(store, '83');
+      await cancelPendingRefund(app, { id: cancelledNoMessage, storeId: store });
       const expired = await pendingRequest(store, '84');
       await withMessage(expired, store);
       await expireNow(expired);
       await expireDue(approver, { storeId: store, limit: 50 });
       const other = newStore();
       const elsewhere = await pendingRequest(other, '85');
-      await withMessage(elsewhere, other);
-      await decide(approver, click(elsewhere, other, 'deny'));
+      await decide(approver, await clickSaved(elsewhere, other, 'deny'));
 
       const rows = await listFinalMessages(approver, { storeId: store, withinHours: 48, limit: 50 });
       expect(rows.map((row) => [row.id, row.status])).toEqual([
@@ -617,8 +711,7 @@ describe.skipIf(!ENABLED)('approval process SQL as the real gateway_approver (GA
     it('an approved request appears once its refund is recorded (succeeded)', async () => {
       const store = newStore();
       const id = await pendingRequest(store, '86');
-      await withMessage(id, store);
-      await decide(approver, click(id, store, 'approve'));
+      await decide(approver, await clickSaved(id, store, 'approve'));
       await recordStep(approver, {
         id,
         expectedStatus: 'approved',
@@ -634,8 +727,7 @@ describe.skipIf(!ENABLED)('approval process SQL as the real gateway_approver (GA
       const ids: string[] = [];
       for (const order of ['87', '88', '89']) {
         const id = await pendingRequest(store, order);
-        await withMessage(id, store);
-        await decide(approver, click(id, store, 'deny'));
+        await decide(approver, await clickSaved(id, store, 'deny'));
         ids.push(id);
       }
       const [old, older, outside] = ids as [string, string, string];
@@ -646,6 +738,45 @@ describe.skipIf(!ENABLED)('approval process SQL as the real gateway_approver (GA
       expect(rows.map((row) => row.id)).toEqual([older, old]);
       const one = await listFinalMessages(approver, { storeId: store, withinHours: 48, limit: 1 });
       expect(one.map((row) => row.id)).toEqual([older]);
+    });
+
+    it('offset: page after page gives every row once, in the same order; past the end is empty', async () => {
+      const store = newStore();
+      const ids: string[] = [];
+      for (let i = 0; i < 5; i += 1) {
+        const id = await pendingRequest(store, `${210 + i}`);
+        await decide(approver, await clickSaved(id, store, 'deny'));
+        ids.push(id);
+      }
+      // Three rows changed at the same moment: the id decides their order, so no page repeats or skips one.
+      const sameMoment = ids.slice(1, 4);
+      const client = await admin.connect();
+      try {
+        await client.query('begin');
+        await client.query('alter table gateway.action_requests disable trigger action_requests_before_update');
+        await client.query(
+          "update gateway.action_requests set updated_at = now() - interval '1 hour' where id = any($1::uuid[])",
+          [sameMoment],
+        );
+        await client.query('alter table gateway.action_requests enable trigger action_requests_before_update');
+        await client.query('commit');
+      } catch (error) {
+        await client.query('rollback');
+        throw error;
+      } finally {
+        client.release();
+      }
+      const page = async (limit: number, offset?: number) => {
+        const options = { storeId: store, withinHours: 48, limit, ...(offset === undefined ? {} : { offset }) };
+        return (await listFinalMessages(approver, options)).map((row) => row.id);
+      };
+      const all = [...sameMoment.sort(), ids[0], ids[4]];
+      expect(await page(50, 0)).toEqual(all);
+      expect(await page(2)).toEqual(all.slice(0, 2)); // no offset = from the start
+      expect(await page(2, 0)).toEqual(all.slice(0, 2));
+      expect(await page(2, 2)).toEqual(all.slice(2, 4));
+      expect(await page(2, 4)).toEqual(all.slice(4));
+      expect(await page(2, 6)).toEqual([]);
     });
   });
 
@@ -714,7 +845,7 @@ describe.skipIf(!ENABLED)('approval process SQL as the real gateway_approver (GA
   describe('reconcile takes an approved request nobody finished (C3), as the app role', () => {
     async function approvedAndOld(store: string, orderId: string): Promise<string> {
       const id = await pendingRequest(store, orderId);
-      const result = await decide(approver, click(id, store, 'approve'));
+      const result = await decide(approver, await clickSaved(id, store, 'approve'));
       if (result.outcome !== 'decided') throw new Error('expected decided');
       await ageRow(id, 1);
       return id;
@@ -724,7 +855,7 @@ describe.skipIf(!ENABLED)('approval process SQL as the real gateway_approver (GA
       const store = newStore();
       const old = await approvedAndOld(store, '90');
       const young = await pendingRequest(store, '91');
-      await decide(approver, click(young, store, 'approve'));
+      await decide(approver, await clickSaved(young, store, 'approve'));
       const list = await listReconcileCandidates(app, { storeId: store, minAgeSeconds: SAFE_DELAY_SECONDS });
       expect(list.recent).toBe(1);
       expect(list.candidates.map((c) => [c.id, c.status, c.decision, c.reasonCode])).toEqual([
@@ -764,6 +895,52 @@ describe.skipIf(!ENABLED)('approval process SQL as the real gateway_approver (GA
       });
       expect(await rawRow(id)).toMatchObject({ status: 'succeeded', approver: APPROVER });
       expect((await auditRows(id)).at(-1)).toMatchObject({ outcome: 'reconciled:found', store_refund_id: '77' });
+    });
+  });
+
+  describe('get_action_status as the app role: what the agent sees of a person\'s decision', () => {
+    /** The answer for the request, by its key, exactly as the tool builds it. */
+    async function statusOf(store: string, id: string) {
+      const key = (await app.query('select idempotency_key from gateway.action_requests where id = $1', [id])).rows[0];
+      const answer = answerFromAction(await readAction(app, { storeId: store, idempotencyKey: key.idempotency_key }));
+      if (!answer.ok) throw new Error(answer.code);
+      expect(JSON.stringify(answer)).not.toContain(APPROVER); // never who decided
+      return answer.data;
+    }
+
+    it('waiting, approved, then refunded', async () => {
+      const store = newStore();
+      const id = await pendingRequest(store, '95');
+      expect(await statusOf(store, id)).toMatchObject({
+        action: 'refund',
+        order_id: '95',
+        request_id: id,
+        status: 'pending_approval',
+        amount: '89.00',
+        currency: 'USD',
+        store_refund_id: null,
+      });
+      await decide(approver, await clickSaved(id, store, 'approve'));
+      expect(await statusOf(store, id)).toMatchObject({ status: 'approved', store_refund_id: null });
+      await recordStep(approver, {
+        id,
+        expectedStatus: 'approved',
+        change: { status: 'succeeded', ...NEEDS, storeRefundId: '902' },
+        audit: { eventType: 'execution', outcome: 'created', detail: {}, actor: APPROVALS_ACTOR },
+      });
+      expect(await statusOf(store, id)).toMatchObject({ status: 'succeeded', store_refund_id: '902' });
+    });
+
+    it('denied, and expired', async () => {
+      const store = newStore();
+      const denied = await pendingRequest(store, '96');
+      await decide(approver, await clickSaved(denied, store, 'deny'));
+      expect(await statusOf(store, denied)).toMatchObject({ status: 'denied', store_refund_id: null });
+      const expired = await pendingRequest(store, '97');
+      await expireNow(expired);
+      expect((await statusOf(store, expired)).status).toBe('pending_approval'); // until the next round
+      await expireDue(approver, { storeId: store, limit: 50 });
+      expect((await statusOf(store, expired)).status).toBe('expired');
     });
   });
 
