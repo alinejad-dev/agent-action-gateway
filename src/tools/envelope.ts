@@ -7,7 +7,8 @@ export type ErrorCode =
   | 'INTERNAL_ERROR'
   | 'IDEMPOTENCY_KEY_REUSED' // request_refund, cancel_order: the key was already used with other values
   | 'REFUND_PENDING' // request_refund: another request for this order is still open
-  | 'CANCEL_PENDING'; // cancel_order: another request for this order is still open
+  | 'CANCEL_PENDING' // cancel_order: another request for this order is still open
+  | 'REQUEST_NOT_FOUND'; // get_action_status: no request is saved under this key
 
 type ToolResult = {
   content: { type: 'text'; text: string }[];

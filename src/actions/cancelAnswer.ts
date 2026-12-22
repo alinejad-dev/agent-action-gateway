@@ -82,23 +82,25 @@ const PAID_ORDER_NEXT_STEP =
   'The order is paid: cancelling it would not return the money. A person must handle it in the store. ' +
   'Do not retry.';
 
+/** What the agent may know about a stored cancel request. Shared by cancel_order and get_action_status. */
+export function cancelDataFromRow(row: StoredCancelRequest): Omit<CancelAnswerData, 'replayed'> {
+  const paid = row.status === 'rejected' && row.reasonCode === 'PAID_ORDER';
+  return {
+    request_id: row.id,
+    status: row.status,
+    decision: row.decision,
+    reason_code: row.reasonCode,
+    next_step: paid ? PAID_ORDER_NEXT_STEP : NEXT_STEP[row.status],
+  };
+}
+
 /** The tool's answer, built only from the stored row (first call and replay alike). */
 export function answerFromCancelRow(row: StoredCancelRequest, replayed: boolean): CancelAnswer {
   if (row.status === 'failed' && row.reasonCode === 'STORE_UNAVAILABLE') {
     return { ok: false, code: 'STORE_UNAVAILABLE', message: STORE_UNAVAILABLE_MESSAGE };
   }
-  const paid = row.status === 'rejected' && row.reasonCode === 'PAID_ORDER';
-  return {
-    ok: true,
-    data: {
-      request_id: row.id,
-      status: row.status,
-      decision: row.decision,
-      reason_code: row.reasonCode,
-      replayed,
-      next_step: paid ? PAID_ORDER_NEXT_STEP : NEXT_STEP[row.status],
-    },
-  };
+  const { next_step, ...data } = cancelDataFromRow(row);
+  return { ok: true, data: { ...data, replayed, next_step } };
 }
 
 /** Same key, other values (another order, or the key was used for a refund). Nothing is saved. */

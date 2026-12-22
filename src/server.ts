@@ -1,6 +1,7 @@
 import { McpServer } from '@modelcontextprotocol/server';
 import * as z from 'zod/v4';
 import { registerCancelOrderTool, type CancelToolDeps } from './tools/cancelOrder.js';
+import { registerGetActionStatusTool } from './tools/getActionStatus.js';
 import { registerGetOrderTool } from './tools/getOrder.js';
 import { registerRequestRefundTool, type RefundToolDeps } from './tools/requestRefund.js';
 import { registerSearchOrdersTool } from './tools/searchOrders.js';
@@ -45,6 +46,10 @@ export function createServer(
   }
   if (cancel !== null) {
     registerCancelOrderTool(server, cancel);
+  }
+  if (refund !== null) {
+    // Offered whenever an action can be requested (cancel_order is never on without request_refund).
+    registerGetActionStatusTool(server, { db: refund.flow.db, storeId: refund.flow.storeId });
   }
 
   return server;

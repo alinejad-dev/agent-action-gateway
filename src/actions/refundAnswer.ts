@@ -162,28 +162,30 @@ export const STORE_UNAVAILABLE_MESSAGE =
   'The store did not answer while the order was being read. Nothing was sent to the store. ' +
   'To try again later, use a new idempotency_key.';
 
+/** What the agent may know about a stored refund request. Shared by request_refund and get_action_status. */
+export function refundDataFromRow(row: StoredRefundRequest): Omit<RefundAnswerData, 'replayed'> {
+  return {
+    request_id: row.id,
+    status: row.status,
+    decision: row.decision,
+    reason_code: row.reasonCode,
+    amount: formatCents(row.amountCents),
+    currency: row.currency,
+    store_refund_id: row.storeRefundId,
+    next_step:
+      row.status === 'rejected' && row.reasonCode === 'PREVIOUSLY_DENIED'
+        ? PREVIOUSLY_DENIED_NEXT_STEP
+        : NEXT_STEP[row.status],
+  };
+}
+
 /** The tool's answer, built only from the stored row (first call and replay alike). */
 export function answerFromRow(row: StoredRefundRequest, replayed: boolean): RefundAnswer {
   if (row.status === 'failed' && row.reasonCode === 'STORE_UNAVAILABLE') {
     return { ok: false, code: 'STORE_UNAVAILABLE', message: STORE_UNAVAILABLE_MESSAGE };
   }
-  return {
-    ok: true,
-    data: {
-      request_id: row.id,
-      status: row.status,
-      decision: row.decision,
-      reason_code: row.reasonCode,
-      amount: formatCents(row.amountCents),
-      currency: row.currency,
-      store_refund_id: row.storeRefundId,
-      replayed,
-      next_step:
-        row.status === 'rejected' && row.reasonCode === 'PREVIOUSLY_DENIED'
-          ? PREVIOUSLY_DENIED_NEXT_STEP
-          : NEXT_STEP[row.status],
-    },
-  };
+  const { next_step, ...data } = refundDataFromRow(row);
+  return { ok: true, data: { ...data, replayed, next_step } };
 }
 
 /** Same key, other values (another order, amount or currency). Nothing is saved. */
