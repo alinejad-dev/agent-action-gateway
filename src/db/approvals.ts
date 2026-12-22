@@ -172,9 +172,12 @@ export async function saveMessage(
 
 // The one atomic decision. Two clicks (two people, two devices, a duplicate message) end as one decision:
 // the second update finds the row no longer pending. "expires_at > now()": the database clock decides.
+// The click must come from the message saved with this request: a button on any other message could show another
+// order or amount than the one it decides. No message saved yet = null = no match: nothing changes.
 const DECIDE = `update gateway.action_requests
   set status = $3, approver = $4
   where id = $1 and store_id = $2 and action = 'refund' and status = 'pending_approval' and expires_at > now()
+    and slack_channel = $5 and slack_message_ts = $6
   returning ${COLUMNS}`;
 
 const SELECT_ONE = `select ${COLUMNS},
@@ -187,13 +190,14 @@ export type DecideRequest = Readonly<{
   storeId: string;
   decision: 'approve' | 'deny';
   approver: string; // Slack user ID, already on the approver list
-  channel: string; // where the click came from (audit detail)
+  channel: string; // the clicked message: must be the one saved with the request (also the audit detail)
   messageTs: string;
 }>;
 
 export type DecideResult =
   | Readonly<{ outcome: 'decided'; row: ApprovalRow }>
-  // Already decided, finished, cancelled, or its expiry has passed: nothing changed, no audit entry.
+  // Already decided, finished, cancelled, its expiry has passed, or the click came from a message that is not the
+  // saved one (row.slackChannel / slackMessageTs tell): nothing changed, no audit entry.
   | Readonly<{ outcome: 'not_open'; row: ApprovalRow; pastExpiry: boolean }>
   // No refund request with this id in this store: nothing changed.
   | Readonly<{ outcome: 'not_found' }>;
@@ -207,7 +211,14 @@ export async function decide(db: RequestsDb, request: DecideRequest): Promise<De
   checkSlackRef(request.channel, request.messageTs, 'decide');
   const status = request.decision === 'approve' ? 'approved' : 'denied';
   return inTransaction(db, async (client) => {
-    const updated = await client.query(DECIDE, [request.id, request.storeId, status, request.approver]);
+    const updated = await client.query(DECIDE, [
+      request.id,
+      request.storeId,
+      status,
+      request.approver,
+      request.channel,
+      request.messageTs,
+    ]);
     if (updated.rowCount === 1) {
       const row = approvalRowFromDb(singleRow(updated.rows, 'decide'));
       await insertAudit(client, REFUND_TOOL, row.id, 'approval', status, slackActor(request.approver), {

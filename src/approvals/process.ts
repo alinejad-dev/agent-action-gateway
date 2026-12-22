@@ -114,6 +114,9 @@ export const FINAL_WINDOW_HOURS = 48;
 
 export const UNKNOWN_REQUEST_TEXT = 'Unknown request. Nothing changed.';
 export const EXPIRED_TEXT = 'This request has expired. Nothing changed.';
+export const OTHER_MESSAGE_TEXT =
+  'This is not the current message for this request. Nothing changed. Please use the current message in the channel.';
+export const NOT_READY_TEXT = 'This message is not ready yet. Nothing changed. Please click again in a moment.';
 export const NOT_SAVED_TEXT =
   'Approved, but the result could not be saved. Do not refund by hand: reconciliation will check the store.';
 
@@ -167,11 +170,19 @@ async function showResult(deps: ProcessDeps, row: ApprovalRow, channel: string, 
   return result.ok;
 }
 
-/** showResult for a final status, remembered so the next round does not send the same update again. */
-async function showFinal(deps: ProcessDeps, row: ApprovalRow, channel: string, ts: string): Promise<void> {
-  if (await showResult(deps, row, channel, ts)) {
-    deps.shown.add(shownKey(row));
+/**
+ * showResult for a final status on the request's SAVED message, remembered so the next round does not send the same
+ * update again. Only the saved message counts as shown. true = updated.
+ */
+async function showFinal(deps: ProcessDeps, row: ApprovalRow): Promise<boolean> {
+  if (row.slackChannel === null || row.slackMessageTs === null) {
+    return false;
   }
+  if (!(await showResult(deps, row, row.slackChannel, row.slackMessageTs))) {
+    return false;
+  }
+  deps.shown.add(shownKey(row));
+  return true;
 }
 
 async function tell(deps: ProcessDeps, responseUrl: string | null, text: string): Promise<void> {
@@ -238,23 +249,39 @@ async function runClick(deps: ProcessDeps, payload: unknown): Promise<void> {
   }
   if (result.outcome === 'not_open') {
     const { row } = result;
+    if (row.status === 'in_progress') {
+      deps.log(`request ${row.id}: clicked while in_progress`);
+      await tell(deps, responseUrl, UNKNOWN_REQUEST_TEXT);
+      return;
+    }
+    // decide already refused the click in the database; from here on it is only about the right answer.
+    if (
+      row.slackMessageTs !== null &&
+      (row.slackChannel !== click.channelId || row.slackMessageTs !== click.messageTs)
+    ) {
+      // A copy posted twice, or another request's message: neither the request nor the clicked message changes.
+      deps.log(`request ${row.id}: clicked on a message that is not its saved one`);
+      await tell(deps, responseUrl, OTHER_MESSAGE_TEXT);
+      return;
+    }
+    if (row.status === 'pending_approval' && !result.pastExpiry) {
+      // Clicked between posting the message and saving it (postRound); saved by now or in a moment.
+      deps.log(`request ${row.id}: clicked before its message was saved`);
+      await tell(deps, responseUrl, NOT_READY_TEXT);
+      return;
+    }
     if (row.status === 'pending_approval') {
       // Past its expiry; the next round expires it and updates the message.
       deps.log(`request ${row.id}: clicked after its expiry`);
       await tell(deps, responseUrl, EXPIRED_TEXT);
       return;
     }
-    if (row.status === 'in_progress') {
-      deps.log(`request ${row.id}: clicked while in_progress`);
-      await tell(deps, responseUrl, UNKNOWN_REQUEST_TEXT);
-      return;
-    }
     deps.log(`request ${row.id}: already ${row.status}`);
     // approved: the click that approved it is still sending the refund and updates the message itself; an
     // update from here could arrive after its final one and show "being sent" again.
     if (row.status !== 'approved') {
-      // B12: old message, second click, second person: show the stored result again.
-      await showFinal(deps, row, click.channelId, click.messageTs);
+      // B12: second click, second person, an update that failed: show the stored result again.
+      await showFinal(deps, row);
     }
     await tell(deps, responseUrl, alreadyDecidedText(row));
     return;
@@ -263,18 +290,19 @@ async function runClick(deps: ProcessDeps, payload: unknown): Promise<void> {
   const decided = result.row;
   deps.log(`request ${decided.id}: ${decided.status} by ${decided.approver ?? 'nobody'}`);
   if (decided.status === 'denied') {
-    await showFinal(deps, decided, click.channelId, click.messageTs);
+    await showFinal(deps, decided);
     await tell(deps, responseUrl, resultLine(decided));
     return;
   }
   // "Approved by ...: being sent to the store." first, awaited: it must never arrive after the final text.
+  // The clicked message is the saved one: decide checked it in the same update.
   await showResult(deps, decided, click.channelId, click.messageTs);
   const finished = await executeApproved(deps, decided);
   if (finished === null) {
     await tell(deps, responseUrl, NOT_SAVED_TEXT);
     return;
   }
-  await showFinal(deps, finished, click.channelId, click.messageTs);
+  await showFinal(deps, finished);
   await tell(deps, responseUrl, resultLine(finished));
 }
 
@@ -367,18 +395,6 @@ async function finish(deps: ProcessDeps, row: ApprovalRow, step: RefundStep): Pr
   }
 }
 
-/**
- * A message posted for a request that was decided meanwhile: the stored result at once. A final status is
- * remembered (showFinal); approved is shown as "being sent" and its final text comes from the next rounds.
- */
-async function showFinalOrApproved(deps: ProcessDeps, row: ApprovalRow, ts: string): Promise<void> {
-  if (row.status === 'approved') {
-    await showResult(deps, row, deps.click.channelId, ts);
-  } else {
-    await showFinal(deps, row, deps.click.channelId, ts);
-  }
-}
-
 // ---- Rounds (B6, C1, C2) ----
 
 /** B6: post this store's waiting requests that have no message yet. Returns how many were posted and saved. */
@@ -415,11 +431,12 @@ export async function postRound(deps: ProcessDeps): Promise<number> {
       deps.log(`request ${row.id}: message posted`);
       continue;
     }
-    // Decided, cancelled or expired between the list and the save: show the result on the new message at once.
+    // Cancelled or expired between the list and the save: show the result on the new message at once. It is not the
+    // saved message, so it is not remembered as shown (the rounds only update saved ones).
     const current = await deps.db.readRequest({ id: row.id, storeId: deps.storeId });
     if (current !== null && current.status !== 'pending_approval' && current.status !== 'in_progress') {
       deps.log(`request ${row.id}: ${current.status} before its message was saved`);
-      await showFinalOrApproved(deps, current, posted.ts);
+      await showResult(deps, current, deps.click.channelId, posted.ts);
     } else {
       deps.log(`request ${row.id}: message posted but not saved`);
     }
@@ -449,15 +466,14 @@ export async function housekeepingRound(deps: ProcessDeps): Promise<number> {
       offset,
     });
     for (const row of finals) {
-      if (deps.shown.has(shownKey(row)) || row.slackChannel === null || row.slackMessageTs === null) {
+      if (deps.shown.has(shownKey(row))) {
         continue;
       }
       if (tried === FINAL_LIMIT) {
         return updated;
       }
       tried += 1;
-      if (await showResult(deps, row, row.slackChannel, row.slackMessageTs)) {
-        deps.shown.add(shownKey(row));
+      if (await showFinal(deps, row)) {
         updated += 1;
       }
     }

@@ -266,8 +266,18 @@ describe('decide', () => {
     const result = await decide(fake.db, CLICK);
     expect(result).toEqual({ outcome: 'decided', row: { ...ROW, status: 'approved', approver: 'U0BB2S2Q456' } });
     expect(fake.sqls()[0]).toBe('BEGIN');
-    expect(fake.calls[1]?.params).toEqual([ID, 'lumio-demo', 'approved', 'U0BB2S2Q456']);
-    expect(fake.sqls()[1]).toContain("status = 'pending_approval' and expires_at > now()");
+    expect(fake.calls[1]?.params).toEqual([
+      ID,
+      'lumio-demo',
+      'approved',
+      'U0BB2S2Q456',
+      'C0CSZHM2K1N',
+      '1797491738.218199',
+    ]);
+    // The clicked message is checked in the update itself, not before or after it.
+    expect(fake.sqls()[1]).toContain(
+      "status = 'pending_approval' and expires_at > now() and slack_channel = $5 and slack_message_ts = $6 returning",
+    );
     expect(fake.calls[2]?.params).toEqual([
       ID,
       'approval',

@@ -8,7 +8,9 @@ import {
   FINAL_WINDOW_HOURS,
   handleClick,
   housekeepingRound,
+  NOT_READY_TEXT,
   NOT_SAVED_TEXT,
+  OTHER_MESSAGE_TEXT,
   POST_LIMIT,
   postRound,
   startLoops,
@@ -33,7 +35,6 @@ const CHANNEL = 'C0CSZHM2K1N';
 const ALI = 'U0BB2S2Q456';
 const STRANGER = 'U0STRANGER1';
 const TS = '1797491738.000100';
-const CLICK_TS = '1797491738.000200';
 const RESPONSE_URL = 'https://hooks.slack.com/actions/T0B9T3UEM0F/1/abc';
 const VERSION = '2026-12-17.1+aaaaaaaaaaaa';
 const NOW = new Date('2026-12-18T08:00:00Z');
@@ -114,7 +115,8 @@ function fakeDb(rows: ApprovalRow[], options: { failStep?: boolean; expired?: Se
       calls.push({ name: 'decide', args });
       const current = table.get(args.id);
       if (current === undefined) return { outcome: 'not_found' };
-      if (current.status !== 'pending_approval' || pastExpiry(args.id)) {
+      const savedMessage = current.slackChannel === args.channel && current.slackMessageTs === args.messageTs;
+      if (current.status !== 'pending_approval' || pastExpiry(args.id) || !savedMessage) {
         return { outcome: 'not_open', row: current, pastExpiry: pastExpiry(args.id) };
       }
       const decided = {
@@ -243,7 +245,7 @@ function payload(change: { action?: string; value?: string; user?: string; chann
     team: { id: TEAM },
     channel: { id: change.channel ?? CHANNEL },
     user: { id: change.user ?? ALI, name: 'ali' },
-    container: { message_ts: CLICK_TS },
+    container: { message_ts: TS },
     actions: [{ action_id: change.action ?? 'approve_refund', value: change.value ?? ID }],
     ...(change.url === 'none' ? {} : { response_url: change.url ?? RESPONSE_URL }),
   };
@@ -306,10 +308,10 @@ describe('handleClick: Deny', () => {
     await handleClick(t.deps, payload({ action: 'deny_refund' }));
     expect(t.db.calls[0]).toEqual({
       name: 'decide',
-      args: { id: ID, storeId: 'lumio-demo', decision: 'deny', approver: ALI, channel: CHANNEL, messageTs: CLICK_TS },
+      args: { id: ID, storeId: 'lumio-demo', decision: 'deny', approver: ALI, channel: CHANNEL, messageTs: TS },
     });
     expect(t.slack.calls).toEqual([
-      { name: 'update', channel: CHANNEL, ts: CLICK_TS, text: `Refund for order 22: Denied by <@${ALI}>. Nothing was refunded.` },
+      { name: 'update', channel: CHANNEL, ts: TS, text: `Refund for order 22: Denied by <@${ALI}>. Nothing was refunded.` },
       { name: 'respond', ts: RESPONSE_URL, text: `Denied by <@${ALI}>. Nothing was refunded.` },
     ]);
     expect(t.store.reads).toEqual([]);
@@ -370,8 +372,8 @@ describe('handleClick: Approve (B9)', () => {
     const approvedText = `Approved by <@${ALI}>: being sent to the store.`;
     const doneText = `Approved by <@${ALI}>: refund recorded in the store (refund 77).`;
     expect(t.slack.calls).toEqual([
-      { name: 'update', channel: CHANNEL, ts: CLICK_TS, text: `Refund for order 22: ${approvedText}` },
-      { name: 'update', channel: CHANNEL, ts: CLICK_TS, text: `Refund for order 22: ${doneText}` },
+      { name: 'update', channel: CHANNEL, ts: TS, text: `Refund for order 22: ${approvedText}` },
+      { name: 'update', channel: CHANNEL, ts: TS, text: `Refund for order 22: ${doneText}` },
       { name: 'respond', ts: RESPONSE_URL, text: doneText },
     ]);
     expect([...t.deps.shown]).toEqual([`${ID}:succeeded`]);
@@ -504,7 +506,7 @@ describe('handleClick: a request that is no longer open (B12)', () => {
     await handleClick(t.deps, payload());
     const line = `Denied by <@${ALI}>. Nothing was refunded.`;
     expect(t.slack.calls).toEqual([
-      { name: 'update', channel: CHANNEL, ts: CLICK_TS, text: `Refund for order 22: ${line}` },
+      { name: 'update', channel: CHANNEL, ts: TS, text: `Refund for order 22: ${line}` },
       { name: 'respond', ts: RESPONSE_URL, text: `Already decided. ${line}` },
     ]);
     expect(alreadyDecidedText(denied)).toBe(`Already decided. ${line}`);
@@ -525,6 +527,39 @@ describe('handleClick: a request that is no longer open (B12)', () => {
     const t = setup([row({ status: 'in_progress', decision: null, reasonCode: null })]);
     await handleClick(t.deps, payload());
     expect(t.slack.calls.map((c) => c.text)).toEqual([UNKNOWN_REQUEST_TEXT]);
+  });
+
+  it.each(['pending_approval', 'approved', 'denied', 'cancelled'] as const)(
+    'a click from a message that is not the saved one (%s): private answer only',
+    async (status) => {
+      const before = row({ ...withMessage, slackMessageTs: '1797491738.000900', status });
+      const t = setup([before]);
+      await handleClick(t.deps, payload());
+      expect(t.slack.calls).toEqual([{ name: 'respond', ts: RESPONSE_URL, text: OTHER_MESSAGE_TEXT }]);
+      expect(t.logs.at(-1)).toBe(`request ${ID}: clicked on a message that is not its saved one`);
+      expect(t.db.table.get(ID)).toEqual(before);
+      expect(t.store.reads).toEqual([]);
+      expect(t.store.refunds).toEqual([]);
+      expect(t.deps.shown.size).toBe(0);
+    },
+  );
+
+  it('the message is saved between the refused update and the read: click again, nothing decided', async () => {
+    const t = setup([row(withMessage)]);
+    const db: ApprovalsDb = {
+      ...t.deps.db,
+      decide: async () => ({ outcome: 'not_open', row: row(withMessage), pastExpiry: false }),
+    };
+    await handleClick({ ...t.deps, db }, payload());
+    expect(t.slack.calls).toEqual([{ name: 'respond', ts: RESPONSE_URL, text: NOT_READY_TEXT }]);
+  });
+
+  it('cancelled before its message was saved: the clicker hears the result, no message is touched', async () => {
+    const t = setup([row({ status: 'cancelled' })]);
+    await handleClick(t.deps, payload());
+    expect(t.slack.calls).toEqual([
+      { name: 'respond', ts: RESPONSE_URL, text: 'Already decided. Cancelled by an operator. Nothing was refunded.' },
+    ]);
   });
 
   it('never throws: an error inside is logged by its name only', async () => {
@@ -611,21 +646,7 @@ describe('postRound (B6, B7)', () => {
       ['update', '1797491800.000001', 'Refund for order 22: Cancelled by an operator. Nothing was refunded.'],
     ]);
     expect(t.logs).toEqual([`request ${ID}: cancelled before its message was saved`]);
-    expect([...t.deps.shown]).toEqual([`${ID}:cancelled`]);
-  });
-
-  it('approved before the save: "being sent" on the new message, not remembered as final', async () => {
-    const t = setup([row()]);
-    const db = {
-      ...t.deps.db,
-      saveMessage: async () => {
-        t.db.table.set(ID, row({ status: 'approved', approver: ALI }));
-        return false;
-      },
-    };
-    await postRound({ ...t.deps, db });
-    expect(t.slack.calls.at(-1)?.text).toBe(`Refund for order 22: Approved by <@${ALI}>: being sent to the store.`);
-    expect(t.deps.shown.size).toBe(0);
+    expect(t.deps.shown.size).toBe(0); // only the saved message counts as shown
   });
 
   it('still waiting but not saved: logged only', async () => {

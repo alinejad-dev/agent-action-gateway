@@ -648,7 +648,7 @@ Out of scope: multi-tenant hosting, a web dashboard, a third store platform, ref
 
 - A request held for a person keeps its order locked until someone decides in Slack, it expires (24 hours), or an operator cancels it. While the approval process is not running, nothing is posted and nothing expires (a click after the expiry time is refused by the database); when it starts again, it posts the waiting requests and expires the overdue ones.
 - Only refunds can be approved in Slack. A cancel is never held for a person.
-- One approval process per store. If it crashes between posting a message and saving its reference, the request is posted again after a restart (harmless: a second click shows "already decided").
+- One approval process per store. If it crashes between posting a message and saving its reference, the request is posted again after a restart. Only the saved message can decide: a click on the older copy changes nothing and says to use the current message. The older copy keeps its buttons.
 - Clicks that arrive while the process is stopping are acknowledged but not carried out; the buttons stay and work again after a restart. A request cancelled by an operator while the process was off for more than 48 hours keeps its buttons until someone clicks; the click then shows the result.
 - A Slack message keeps the order facts as they were when it was posted. The decision always uses the order read again after the click.
 - The 24-hour expiry, a click by someone not on the list and the Shopify approval path are tested, but have not been run live.
