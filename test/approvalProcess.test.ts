@@ -444,7 +444,9 @@ describe('handleClick: Approve (B9)', () => {
     expect(t.db.steps[0]?.change).toMatchObject({ status: 'failed', reasonCode: 'STORE_REFUSED', storeRefundId: null });
     expect(t.db.steps[0]?.audit).toMatchObject({ eventType: 'execution', outcome: 'rejected:STORE_REFUSED' });
     expect(t.db.steps[0]?.audit.detail).not.toHaveProperty('storeAmountCents');
-    expect(t.slack.calls.at(-1)?.text).toBe(`Approved by <@${ALI}>, but it was not sent: STORE_REFUSED. Nothing was refunded.`);
+    expect(t.slack.calls.at(-1)?.text).toBe(
+      `Approved by <@${ALI}>, but no refund was recorded in the store: STORE_REFUSED. Nothing was refunded.`,
+    );
   });
 
   it('the store does not confirm: unknown, logged, never retried', async () => {

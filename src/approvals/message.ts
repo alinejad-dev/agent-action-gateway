@@ -262,7 +262,9 @@ export function resultLine(row: DecidedRow): string {
     case 'rejected':
       return `${approvedBy(row)}, but the fresh check rejected it: ${code(row)}. Nothing was refunded.`;
     case 'failed':
-      return `${approvedBy(row)}, but it was not sent: ${code(row)}. Nothing was refunded.`;
+      // Never "not sent": the store may have refused it (STORE_REFUSED), or reconciliation found no refund there
+      // (NOT_IN_STORE). This text is true for every code.
+      return `${approvedBy(row)}, but no refund was recorded in the store: ${code(row)}. Nothing was refunded.`;
     case 'unknown':
       return (
         `${approvedBy(row)}, but the store did not confirm the refund. ` +

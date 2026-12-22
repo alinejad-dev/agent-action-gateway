@@ -333,9 +333,18 @@ describe('resultLine (built only from the stored row)', () => {
       row('rejected', { reasonCode: 'ALREADY_REFUNDED' }),
       'Approved by <@U0BB2S2Q456>, but the fresh check rejected it: ALREADY_REFUNDED. Nothing was refunded.',
     ],
+    // failed: not sent (STORE_UNAVAILABLE), refused by the store, or not found there by reconciliation.
     [
       row('failed', { reasonCode: 'STORE_UNAVAILABLE' }),
-      'Approved by <@U0BB2S2Q456>, but it was not sent: STORE_UNAVAILABLE. Nothing was refunded.',
+      'Approved by <@U0BB2S2Q456>, but no refund was recorded in the store: STORE_UNAVAILABLE. Nothing was refunded.',
+    ],
+    [
+      row('failed', { reasonCode: 'STORE_REFUSED' }),
+      'Approved by <@U0BB2S2Q456>, but no refund was recorded in the store: STORE_REFUSED. Nothing was refunded.',
+    ],
+    [
+      row('failed', { reasonCode: 'NOT_IN_STORE' }),
+      'Approved by <@U0BB2S2Q456>, but no refund was recorded in the store: NOT_IN_STORE. Nothing was refunded.',
     ],
     [
       row('unknown'),
@@ -382,7 +391,7 @@ describe('resultLine (built only from the stored row)', () => {
 
   it('escapes stored codes and ids', () => {
     expect(resultLine(row('succeeded', { storeRefundId: '<b>' }))).toContain('(refund &lt;b&gt;)');
-    expect(resultLine(row('failed', { reasonCode: 'A&B' }))).toContain('not sent: A&amp;B.');
+    expect(resultLine(row('failed', { reasonCode: 'A&B' }))).toContain('in the store: A&amp;B.');
   });
 });
 
