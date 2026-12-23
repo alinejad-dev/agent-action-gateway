@@ -6,7 +6,7 @@ import { loadPlatformPolicy } from '../policy/policyFile.js';
 import { formatCents } from '../woo/money.js';
 
 // Cancels this store's refund requests that wait for a person (status pending_approval), after "yes".
-// Until Phase 3 (Slack approval) nothing else can finish them, and each one locks its order.
+// Without this script only a decision in Slack or the expiry ends them (npm run approvals); each one locks its order.
 // Runs as the app role from .env. Each request is cancelled in its own transaction together with its
 // audit entry. Nothing is sent to the store: a pending request never reached it.
 // Run: npm run requests:cancel-pending

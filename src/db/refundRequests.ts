@@ -384,8 +384,8 @@ export async function insertAudit(
 }
 
 // ---- Cancelling requests that wait for a person (npm run requests:cancel-pending) ----
-// Until Phase 3 (Slack approval) nothing else can finish a pending_approval request, and each one
-// locks its order. A pending request never reached the store, so cancelling it only changes the row.
+// An operator's way to end a pending_approval request; the others are a decision in Slack and the expiry (both made
+// by the approval process). Each one locks its order. A pending request never reached the store, so cancelling it only changes the row.
 
 /** The audit actor of a cancel made by the cancel-pending script. */
 export const CANCEL_PENDING_ACTOR = 'script:cancel-pending';

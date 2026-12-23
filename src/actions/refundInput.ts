@@ -36,7 +36,7 @@ export const RefundInputSchema = z.strictObject({
     .regex(/^[A-Za-z0-9_-]{8,100}$/, 'must be 8-100 letters, digits, "_" or "-"')
     .describe(
       'A unique key you choose for this refund request (8-100 letters, digits, "_" or "-"). ' +
-        'Sending the same key with the same values again returns the first answer. ' +
+        'Sending the same key with the same values again returns the stored answer. ' +
         'Never reuse a key for a different request.',
     ),
 });
@@ -67,7 +67,7 @@ export function readRefundInput(input: RefundInput): RefundRequestInput {
 
 /**
  * sha256 (64 hex) of the request's values, saved as action_requests.request_hash.
- * Same key + same hash = a replay of the first answer; same key + another hash = the key was reused.
+ * Same key + same hash = a replay of the stored answer; same key + another hash = the key was reused.
  * The idempotency key itself is not part of the hash, and the amount is in cents,
  * so "18" and "18.00" are the same request. The key order is fixed by the object literal.
  */

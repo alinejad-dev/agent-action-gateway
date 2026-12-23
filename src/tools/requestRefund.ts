@@ -22,7 +22,7 @@ export function registerRequestRefundTool(server: McpServer, deps: RefundToolDep
       annotations: {
         readOnlyHint: false,
         destructiveHint: true, // it can record a refund in the store
-        idempotentHint: true, // the same idempotency_key and values return the first answer
+        idempotentHint: true, // the same idempotency_key and values return the stored answer
         openWorldHint: true,
       },
     },
