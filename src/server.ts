@@ -20,7 +20,7 @@ export function createServer(
   refund: RefundToolDeps | null,
   cancel: CancelToolDeps | null,
 ): McpServer {
-  const server = new McpServer({ name: 'agent-action-gateway', version: '0.2.0' });
+  const server = new McpServer({ name: 'agent-action-gateway', version: '0.3.0' });
 
   server.registerTool(
     'ping',
