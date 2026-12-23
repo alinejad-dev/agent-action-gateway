@@ -7,14 +7,17 @@ Updated Dec 13, 2026: `002_human_approval.sql` applied. It adds the database sid
 `approved` / `denied` / `expired`, a separate role `gateway_approver`, two audit event types) and fixes the
 `search_path` of both trigger functions. `npm run db:selftest` passes on the live database (43 checks).
 Since Dec 18, 2026 the approval process (`npm run approvals`, Slack, role `gateway_approver`) uses it; it ran live
-for the first time on Dec 20, 2026 (one denial, one approved refund on the WooCommerce test store).
+for the first time on Dec 20, 2026 (one denial, one approved refund on the WooCommerce test store), and on Dec 23, 2026
+on a Shopify dev store (the same two cases). Since version 0.3.0 a click must also come from the message
+saved with the request.
 
 The gateway stores two things in Postgres (Supabase, Frankfurt):
 
 - `gateway.action_requests`: one row per action request (a refund or a cancel). Holds the state and acts as the lock.
 - `gateway.audit_log`: append-only record of every decision, execution, approval and refused call.
 
-Read-only tools (`get_order`, `search_orders`) do not touch the database.
+The store read tools (`get_order`, `search_orders`) do not touch the database. `get_action_status` reads one request row
+by store id and idempotency key, as `gateway_app`, and writes nothing (no audit row).
 If the database is down, actions fail closed and reads keep working.
 
 ## Decisions
@@ -69,7 +72,7 @@ Rules for the application code that follow from the schema:
 | `created_at`, `updated_at timestamptz` | Database clock, not app clock |
 | `expires_at timestamptz` (`002`) | Set once, when a request starts waiting for a person; must lie in the future. A request without it can be neither approved nor expired (only cancelled by the operator) |
 | `approver`, `approval_decided_at` (`002`) | The approver's Slack user ID (an ID, never a name), set only together with `approved` / `denied`. The time is set by the trigger for `approved` / `denied` / `expired` and cannot be written directly |
-| `slack_channel`, `slack_message_ts` (`002`) | Where the approval message was posted, so it can be updated later. Set once, as a pair, by the approval process right after posting |
+| `slack_channel`, `slack_message_ts` (`002`) | Where the approval message was posted, so it can be updated later. Set once, as a pair, by the approval process right after posting. A decision only counts if the click came from exactly this message |
 
 Open statuses (`in_progress`, `pending_approval`, `approved`, `unknown`) hold the per-order lock (`approved`: the refund is not sent yet). The lock covers both
 actions: an open refund blocks a cancel of the same order, and the reverse.
@@ -85,7 +88,7 @@ Allowed status changes (everything else is rejected by the trigger):
 | `approved` (`002`) | `rejected` (the live re-check after approval refuses), `succeeded`, `failed`, `unknown` (the approval process); `succeeded` / `failed` also by `requests:reconcile` |
 | `unknown` | `succeeded`, `failed` (`requests:reconcile`) |
 
-The approval process (`src/approvals/`, its SQL in `src/db/approvals.ts`) makes the `002` transitions as `gateway_approver`. After an approval it reads the order again and runs the current policy before the refund is sent; the refund carries the request id, like the flow's (Shopify: also as its idempotency key). If it stops before the result is saved, the row stays `approved` and `requests:reconcile` settles it after 15 minutes.
+The approval process (`src/approvals/`, its SQL in `src/db/approvals.ts`) makes the `002` transitions as `gateway_approver`. A decision is one conditional `UPDATE`: the request is still `pending_approval`, `expires_at` lies in the future, and `slack_channel` / `slack_message_ts` are those of the clicked message. So a click with another request's id, from an older copy, or before the message is saved changes no row. This last condition is in the process's SQL, not in the trigger. After an approval it reads the order again and runs the current policy before the refund is sent; the refund carries the request id, like the flow's (Shopify: also as its idempotency key). If it stops before the result is saved, the row stays `approved` and `requests:reconcile` settles it after 15 minutes.
 
 Status and decision must agree: `rejected` needs `REJECT`, `pending_approval` needs `NEEDS_APPROVAL`,
 `succeeded`/`unknown` need `AUTO_APPROVE` or `NEEDS_APPROVAL` (so a request stopped before its decision can
