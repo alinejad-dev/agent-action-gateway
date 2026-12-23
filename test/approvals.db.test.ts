@@ -357,7 +357,9 @@ describe.skipIf(!ENABLED)('approval process SQL as the real gateway_approver (GA
       expect(await decide(approver, click('00000000-0000-4000-8000-000000000000', store, 'approve'))).toEqual({
         outcome: 'not_found',
       });
-      expect(await decide(approver, click(id, newStore(), 'approve'))).toEqual({ outcome: 'not_found' });
+      // The click is right in everything but the store, so only the store id can refuse it.
+      const elsewhere = { ...(await clickSaved(id, store, 'approve')), storeId: newStore() };
+      expect(await decide(approver, elsewhere)).toEqual({ outcome: 'not_found' });
       const cancel = await claimCancel(app, {
         storeId: store,
         orderId: '24',
